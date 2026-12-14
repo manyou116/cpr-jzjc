@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 // CPR 管理正文上限为 1 MiB；分页预留元数据空间，按 UTF-8 编码后的字节数计量。
-const PAGE_BYTES: usize = 768 * 1024;
+pub(crate) const PAGE_BYTES: usize = 768 * 1024;
 const MAXIMUM_BODY_BYTES: usize = 1024 * 1024;
 
 fn encode(value: &Value) -> Result<Vec<u8>, PluginFault> {
@@ -100,12 +100,16 @@ pub fn reply(
         status = code;
         payload = encode(&value)?;
     }
-    Ok(TypedReply::new(ManagementResponse {
+    Ok(response(status, payload))
+}
+
+pub fn response(status: u16, payload: Vec<u8>) -> TypedReply<ManagementResponse> {
+    TypedReply::new(ManagementResponse {
         status,
         content_type: "application/json".into(),
         headers: vec![],
     })
-    .with_payload(payload))
+    .with_payload(payload)
 }
 
 #[cfg(test)]

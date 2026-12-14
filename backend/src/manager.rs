@@ -131,6 +131,7 @@ impl Manager {
             .filter(|(i, _)| index.is_none_or(|index| *i == index))
             .map(|(_, (j, _))| (j.id.clone(), serde_json::to_value(j).unwrap()));
         self.progress.publish(
+            json!({"config":self.control.config,"configRevision":self.control.config_revision,"lastScheduleAt":self.control.last_schedule_at}),
             self.summaries(),
             self.bank_status(),
             self.control.next_due,
@@ -167,10 +168,11 @@ impl Manager {
         // The RPC layer raises this flag so the next call re-reads persisted
         // state instead of trusting in-memory mutations that never reached the
         // host.
-        if self.loaded && !self.reload_required.swap(false, Ordering::SeqCst) {
+        if !self.reload_required.swap(false, Ordering::SeqCst) && self.loaded {
             return Ok(());
         }
         self.loaded = false;
+        self.progress.bootstrap_ready.send_replace(false);
         self.jobs.clear();
         if let Some(r) = host::state_get(host, "control", "main").await? {
             self.control =
@@ -225,6 +227,7 @@ impl Manager {
         self.control.pending_schedule = None;
         self.save(host).await?;
         self.loaded = true;
+        self.progress.bootstrap_ready.send_replace(true);
         Ok(())
     }
     /// Drops fingerprint banks of the former ModelTrace engine: they cannot be scored by lm-detector. Active jobs that

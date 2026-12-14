@@ -27,6 +27,10 @@ try {
       const b=f.bootstrap;let result={ok:true}
       if(input.path==='api/bootstrap')result=b
       else if(input.path==='api/accounts'){
+        if(location.search==='?slow-accounts' && !window.__failAccounts) {
+          await new Promise(resolve=>{window.__failAccounts=resolve})
+          throw new Error('模拟账户加载失败')
+        }
         const offset=Number(new URLSearchParams(input.query).get('pageOffset')||0),end=Math.min(offset+13,f.accounts.length)
         result={accounts:f.accounts.slice(offset,end),nextOffset:null,pagination:{field:'accounts',snapshot:'ui-accounts',nextOffset:end<f.accounts.length?end:null}}
       }
@@ -51,6 +55,23 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  // A slow or failed account list must not block bootstrap or reset the draft on retry.
+  await page.goto('http://plugin.test/?slow-accounts')
+  await page.waitForFunction(()=>window.__failAccounts && window.__calls.some(c=>c.path==='api/progress'))
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  const saveDraft=page.getByRole('button',{name:'保存全部参数'})
+  await saveDraft.waitFor()
+  assert.ok(await saveDraft.isDisabled())
+  const zone=page.getByLabel('时区',{exact:true})
+  await zone.fill('Asia/Tokyo')
+  await page.locator('form.settings').evaluate(form=>form.requestSubmit())
+  await page.evaluate(()=>window.__failAccounts())
+  await page.getByText(/模拟账户加载失败/).waitFor()
+  await page.getByRole('button',{name:'重试读取账户'}).click()
+  await page.waitForFunction(()=>!!document.querySelector('.savebar button:enabled'))
+  assert.equal(await zone.inputValue(),'Asia/Tokyo')
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/bootstrap').length),1)
+  assert.equal(await page.evaluate(()=>window.__calls.some(c=>c.path==='api/config'||c.path==='api/submit')),false)
   await page.goto('http://plugin.test/')
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).waitFor()
   await page.getByText('未降智',{exact:true}).first().waitFor()

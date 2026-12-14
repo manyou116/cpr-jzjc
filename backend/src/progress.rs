@@ -1,4 +1,5 @@
-use crate::host::now;
+use crate::{host::now, management};
+use gateway_plugin_sdk::{PluginFault, call::management::ManagementResponse, client::TypedReply};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,6 +10,9 @@ use tokio::sync::Notify;
 /// Read-only UI snapshots never wait for model execution or host storage.
 pub struct Progress {
     state: RwLock<Snapshot>,
+    // Recovery can publish intermediate job writes. Only expose bootstrap after
+    // the entire restore has committed, even when a long tick owns Manager.
+    pub bootstrap_ready: tokio::sync::watch::Sender<bool>,
     cancelled: Mutex<BTreeSet<String>>,
     cancellation: Notify,
 }
@@ -16,6 +20,9 @@ pub struct Progress {
 #[derive(Default)]
 struct Snapshot {
     ready: bool,
+    metadata: Value,
+    // Only cache a single bounded response. Large lists use normal snapshot pagination.
+    bootstrap: Option<(Value, Vec<u8>)>,
     epoch: String,
     revision: u64,
     jobs: Vec<Value>,
@@ -30,6 +37,7 @@ struct Snapshot {
 impl Progress {
     pub fn new() -> Self {
         Self {
+            bootstrap_ready: tokio::sync::watch::Sender::new(false),
             state: RwLock::new(Snapshot {
                 epoch: uuid::Uuid::new_v4().to_string(),
                 ..Snapshot::default()
@@ -41,6 +49,7 @@ impl Progress {
 
     pub fn publish(
         &self,
+        metadata: Value,
         jobs: Vec<Value>,
         banks: Value,
         next_due: Option<u64>,
@@ -48,6 +57,8 @@ impl Progress {
         reports: impl Iterator<Item = (String, Value)>,
     ) {
         let mut s = self.state.write().unwrap();
+        s.bootstrap = None;
+        s.metadata = metadata;
         s.jobs = jobs;
         s.banks = banks;
         s.next_due = next_due;
@@ -77,6 +88,7 @@ impl Progress {
     pub fn set_trigger(&self, trigger: Value) {
         let mut s = self.state.write().unwrap();
         if s.trigger != trigger {
+            s.bootstrap = None;
             s.trigger = trigger;
             s.revision += 1;
         }
@@ -122,6 +134,42 @@ impl Progress {
             v["banks"] = s.banks.clone();
         }
         Some(v)
+    }
+
+    pub fn bootstrap(
+        &self,
+        catalog: Value,
+        query: &str,
+    ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
+        let s = self.state.read().unwrap();
+        if query.is_empty()
+            && let Some((previous, bytes)) = &s.bootstrap
+            && previous == &catalog
+        {
+            return Ok(management::response(200, bytes.clone()));
+        }
+        let revision = s.revision;
+        let mut value = s.metadata.clone();
+        value["keys"] = catalog["keys"].clone();
+        value["groups"] = catalog["groups"].clone();
+        value["jobs"] = Value::Array(s.jobs.clone());
+        value["banks"] = s.banks.clone();
+        value["nextDue"] = json!(s.next_due);
+        value["scheduleError"] = json!(s.schedule_error);
+        value["errorTrigger"] = s.trigger.clone();
+        drop(s);
+        if query.is_empty() {
+            let bytes =
+                serde_json::to_vec(&value).map_err(|_| crate::host::fault("响应编码失败"))?;
+            if bytes.len() <= management::PAGE_BYTES {
+                let mut s = self.state.write().unwrap();
+                if revision == s.revision {
+                    s.bootstrap = Some((catalog, bytes.clone()));
+                }
+                return Ok(management::response(200, bytes));
+            }
+        }
+        management::reply(Ok(value), "GET", query)
     }
 
     pub fn report(&self, id: &str) -> Option<Value> {

@@ -1,3 +1,4 @@
+mod account_pages;
 mod banks;
 mod domain;
 mod engine;
@@ -113,24 +114,6 @@ async fn handle(
         serde_json::from_slice(&call.payload).map_err(|_| host::fault("请求JSON格式无效"))?
     };
     match (call.request.method.as_str(), call.request.path.as_str()) {
-        ("GET", "api/bootstrap") => Ok(
-            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
-        ),
-        ("GET", "api/accounts") => {
-            let offset = query("offset").parse::<usize>().unwrap_or(0);
-            let rows = host::accounts(h).await?;
-            let end = (offset + 500).min(rows.len());
-            if offset > rows.len() {
-                return Err(host::fault("账户分页位置无效，请刷新"));
-            }
-            Ok(
-                json!({"accounts":&rows[offset..end],"nextOffset":if end<rows.len(){Some(end)}else{None}}),
-            )
-        }
-        ("GET", "api/models") => {
-            let models:gateway_plugin_sdk::call::host::ModelListResult=host::meta(h,"host.models.list",json!({"client_key_id":query("keyId"),"protocol":"openai","client_version":concat!("modeltrace-health/", env!("CARGO_PKG_VERSION"))})).await?;
-            Ok(json!({"models":models.models}))
-        }
         ("GET", "api/progress") => m
             .progress
             .read(Some(query("since").as_str()), true)
@@ -276,12 +259,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = manager::Manager::new(progress.clone());
     let reload_signal = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
+    let pages = Arc::new(account_pages::AccountPages::default());
     let background = manager.clone();
     let shutdown = manager.clone();
     let management_reload = reload_signal.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .management(registration(), move |call| {
             let manager = manager.clone();
+            let pages = pages.clone();
             let progress = progress.clone();
             let reload_signal = management_reload.clone();
             async move {
@@ -293,6 +278,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|(_, v)| v.into_owned())
                         .unwrap_or_default()
                 };
+                // Display-only host queries do not touch the detection engine.
+                let h = &call.host;
+                if method == "GET" {
+                    match call.request.path.as_str() {
+                        "api/accounts" => {
+                            let result = pages.read(h, query("offset").parse().unwrap_or(0)).await;
+                            return management::reply(result, &method, &request_query);
+                        }
+                        "api/models" => {
+                            let params = json!({
+                                "client_key_id": query("keyId"),
+                                "protocol": "openai",
+                                "client_version": concat!("modeltrace-health/", env!("CARGO_PKG_VERSION")),
+                            });
+                            let result = host::meta(h, "host.models.list", params).await
+                                .map(|models: gateway_plugin_sdk::call::host::ModelListResult| json!({"models":models.models}));
+                            return management::reply(result, &method, &request_query);
+                        }
+                        "api/bootstrap" => {
+                            // Query live catalogs outside Manager, then read a complete snapshot
+                            // without another await between the readiness check and the read.
+                            let catalog = match tokio::try_join!(host::keys(h), host::groups(h)) {
+                                Ok((keys, groups)) => json!({"keys":keys,"groups":groups}),
+                                Err(e) => return management::reply(Err(e), &method, &request_query),
+                            };
+                            let mut ready = progress.bootstrap_ready.subscribe();
+                            while !*ready.borrow_and_update() || reload_signal.load(Ordering::SeqCst) {
+                                tokio::select! {
+                                    _ = ready.changed() => continue,
+                                    mut m = manager.lock() => {
+                                        let mut guard = ReloadOnCancel { flag: reload_signal.clone(), armed: true };
+                                        if let Err(e) = m.load(h).await {
+                                            return management::reply(Err(e), &method, &request_query);
+                                        }
+                                        guard.armed = false;
+                                    }
+                                }
+                            }
+                            return progress.bootstrap(catalog, &request_query);
+                        }
+                        _ => {}
+                    }
+                }
                 let cached = if call.request.method == "GET" {
                     match call.request.path.as_str() {
                         "api/progress" => progress.read(Some(query("since").as_str()), true),
@@ -321,7 +349,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .cancel(&call.host, body["id"].as_str(), source)
                                         .await
                                         .map(|()| json!({"ok":true}));
-                                    guard.armed = false;
+                                    guard.armed = result.is_err();
                                     if result.is_err() {
                                         m.loaded = false;
                                     }
@@ -341,7 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         armed: true,
                     };
                     let result = handle(&mut m, call).await;
-                    guard.armed = false;
+                    guard.armed = result.is_err();
                     if result.is_err() {
                         m.loaded = false;
                     }
@@ -365,7 +393,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or_else(|| host::fault("维护预算不可用"))?;
                     m.instance_id.clone_from(&call.context.instance_id);
                     let result = m.tick(&call.host, budget).await;
-                    guard.armed = false;
+                    guard.armed = result.is_err();
                     if let Err(e) = result {
                         m.loaded = false;
                         return Err(e);

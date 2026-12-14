@@ -13,7 +13,7 @@ import {
 import { api, date, statusLabels } from '../api'
 import type { Account, Banks, Config, ErrorTrigger, Group, TriggerCode } from '../types'
 
-const props = defineProps<{ config: Config; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
+const props = defineProps<{ config: Config; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; accountsReady: boolean; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
 const emit = defineEmits<{ save: [config: Config]; bank: [operation: 'check' | 'apply' | 'rollback' | 'builtin']; error: [message: string] }>()
 
 const uid = useId()
@@ -205,6 +205,7 @@ async function fetchModels() {
   try { models.value = (await api.models(cfg.value.keyId)).models } catch (e) { emit('error', (e as Error).message) } finally { loadingModels.value = false }
 }
 function save() {
+  if (!props.accountsReady || props.busy || importing.value) return
   if (invalidCodes.value.length) { emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
   if (!mapping) { emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
@@ -223,7 +224,7 @@ function save() {
       </div>
       <div class="savebar-actions">
         <span aria-live="polite"><span v-if="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else class="saved"><Check :size="14" />已保存</span></span>
-        <ZButton type="primary" :loading="busy" :disabled="importing" @click="save"><template #icon><Save :size="15" /></template>保存全部参数</ZButton>
+        <ZButton type="primary" :loading="busy" :disabled="importing || !accountsReady" @click="save"><template #icon><Save :size="15" /></template>保存全部参数</ZButton>
       </div>
     </header>
 
@@ -386,7 +387,7 @@ function save() {
       <div class="grid">
         <div class="field"><span class="field-label">账户范围</span><ZSelect v-model="cfg.schedule.scope" :options="scopeOptions" aria-label="定时账户范围" /></div>
         <template v-if="cfg.schedule.scope === 'filter'">
-          <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.schedule.filter.plans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
+          <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.schedule.filter.plans" :disabled="!accountsReady" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="定时订阅筛选" /></div>
           <div class="field"><span class="field-label">账户状态</span><ZSelect v-model="cfg.schedule.filter.status" :options="statusOptions" aria-label="定时状态筛选" /></div>
           <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.schedule.filter.groups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="定时分组筛选" /></div>
           <div class="field"><span class="field-label">账户关键词</span><ZInput v-model="cfg.schedule.filter.keyword" placeholder="名称、邮箱或ID" aria-label="定时关键词" /></div>
@@ -395,7 +396,7 @@ function save() {
           <div class="field-row">
             <label class="field-label" :for="id('ids')">固定账户列表</label>
             <span class="pill tone-neutral">已保存 {{ cfg.schedule.accountIds.length }} 个账户</span>
-            <ZButton size="small" :disabled="!selected.length" @click="cfg.schedule.accountIds = [...selected]">使用账户页所选（{{ selected.length }}）</ZButton>
+            <ZButton size="small" :disabled="!accountsReady || !selected.length" @click="cfg.schedule.accountIds = [...selected]">使用账户页所选（{{ selected.length }}）</ZButton>
           </div>
           <textarea :id="id('ids')" class="control mono" :value="cfg.schedule.accountIds.join('\n')" rows="3" placeholder="每行一个账户ID" spellcheck="false" @input="cfg.schedule.accountIds = ($event.target as HTMLTextAreaElement).value.split(/\s+/).filter(Boolean)" />
         </div>

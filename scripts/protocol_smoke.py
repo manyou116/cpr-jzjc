@@ -1328,6 +1328,38 @@ class Integration(unittest.TestCase):
         self.host.fail_put=None;self.host.tick()
         report=self.host.request('api/report?id='+identity);self.assertEqual(report['status'],'interrupted');self.assertEqual(len(self.host.executions),1)
 
+    def test_dashboard_reads_during_model_callback(self):
+        self.config()
+        identity = self.submit()
+        original = self.host.callback
+        observed = []
+        def callback(method, params, body):
+            if method == 'host.model.stream_read' and not observed:
+                # The model response is withheld until both reads return.
+                started = time.monotonic()
+                dashboard = self.host.request('api/bootstrap')
+                accounts = self.host.request('api/accounts')
+                observed.append(time.monotonic() - started)
+                self.assertEqual(dashboard['jobs'][0]['id'], identity)
+                self.assertEqual(dashboard['jobs'][0]['status'], 'running')
+                self.assertEqual(accounts['accounts'][0]['id'], 'acct-test')
+            return original(method, params, body)
+        self.host.callback = callback
+        self.host.tick()
+        self.assertTrue(observed)
+        self.assertLess(observed[0], 1)
+        self.assertNotEqual(self.host.request('api/bootstrap')['jobs'][0]['status'], 'running')
+
+    def test_bootstrap_cache_tracks_catalog_and_config(self):
+        before = self.host.request('api/bootstrap')
+        self.assertEqual(before, self.host.request('api/bootstrap'))
+        self.host.groups.append({'id':'new', 'name':'新增'})
+        self.assertEqual(self.host.request('api/bootstrap')['groups'][-1]['id'], 'new')
+        self.config()
+        after = self.host.request('api/bootstrap')
+        self.assertGreater(after['configRevision'], before['configRevision'])
+        self.assertEqual(after['config']['keyId'], 'key-test')
+
     def test_progress_and_cancel_do_not_wait_for_probe_lock(self):
         self.config();identity=self.submit();original=self.host.callback;observed=[]
         def callback(method,p,body):

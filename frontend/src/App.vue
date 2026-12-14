@@ -232,7 +232,7 @@ async function refreshProgress() {
 }
 function schedulePoll(delay?: number) {
   if (timer) clearTimeout(timer)
-  if (disposed || document.hidden) return
+  if (disposed || document.hidden || !config.value) return
   timer=setTimeout(poll,delay ?? (failures ? Math.min(30000,1000*2**failures) : (activeJobs.value || jobs.value.some(j=>[j.disableState,j.groupState].some(s=>['pending','attempting'].includes(s)))) ? 1000 : 10000))
 }
 async function poll() {
@@ -243,12 +243,57 @@ async function poll() {
 }
 function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
 
-async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
+const accountsLoading = ref(false), accountsError = ref(''), bootstrapError = ref('')
+const accountsReady = computed(() => !!config.value && !accountsLoading.value && !accountsError.value)
+const canSubmit = computed(() => {
+  if (!accountsReady.value || !confirmIds.value.length) return false
+  const ids = new Set(confirmIds.value)
+  return accounts.value.filter(a => ids.has(a.id) && canDetect(a)).length === ids.size
+})
+let accountRequest = 0
+async function loadAccounts() {
+  // Polling and manual refresh can overlap. Publish only a complete, current list.
+  const request = ++accountRequest
+  accountsLoading.value = true
+  accountsError.value = ''
+  try {
+    const result = await api.accounts()
+    if (!disposed && request === accountRequest) accounts.value = result.accounts
+  } catch (e) {
+    if (disposed || request !== accountRequest) return
+    accountsError.value = (e as Error).message || '账户读取失败'
+    throw e
+  } finally {
+    if (request === accountRequest) accountsLoading.value = false
+  }
+}
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++ } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
-function openSubmit(ids:string[]) { confirmIds.value=ids; confirmOpen.value=true }
-async function submit() { await action(async () => { const signature=[...confirmIds.value].sort().join(','); let id=requestIds.get(signature); if(!id) { id=createRequestId();requestIds.set(signature,id) } await api.submit(confirmIds.value,id); requestIds.delete(signature); confirmOpen.value=false; selected.value=selected.value.filter(id => !confirmIds.value.includes(id)); await refreshJobs(); notice.value='检测已加入后台队列，离开页面后仍会继续。' }) }
-async function save(c:Config) { await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }) }
+async function loadBootstrap() {
+  loading.value = true
+  bootstrapError.value = ''
+  try {
+    const b = await api.bootstrap()
+    if (disposed) return
+    config.value = b.config
+    if (!b.configRevision) config.value.schedule.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+    revision.value = b.configRevision
+    banks.value = b.banks
+    keys.value = b.keys
+    allGroups.value = b.groups
+    jobs.value = b.jobs
+    nextDue.value = b.nextDue
+    scheduleError.value = b.scheduleError
+    errorTrigger.value = b.errorTrigger
+    settingsKey.value++
+    progressRevision = undefined
+    schedulePoll(0)
+  } catch (e) {
+    bootstrapError.value = (e as Error).message || '插件配置读取失败'
+  } finally { loading.value = false }
+}
+function openSubmit(ids:string[]) { if (!accountsReady.value) return; confirmIds.value=ids; confirmOpen.value=true }
+async function submit() { if (!canSubmit.value) return; await action(async () => { const signature=[...confirmIds.value].sort().join(','); let id=requestIds.get(signature); if(!id) { id=createRequestId();requestIds.set(signature,id) } await api.submit(confirmIds.value,id); requestIds.delete(signature); confirmOpen.value=false; selected.value=selected.value.filter(id => !confirmIds.value.includes(id)); await refreshJobs(); notice.value='检测已加入后台队列，离开页面后仍会继续。' }) }
+async function save(c:Config) { if (!accountsReady.value) return; await action(async () => { const r=await api.save(c,revision.value); config.value=r.config; revision.value=r.revision; settingsKey.value++; await refreshJobs(); notice.value='参数已保存。' }) }
 async function bank(operation:'check'|'apply'|'rollback'|'builtin') { await action(async () => { banks.value=await api.bank(operation); notice.value=operation==='check' ? (banks.value.update.error ? '' : banks.value.update.available ? '发现可用更新。' : '当前指纹库已是最新内容。') : '指纹库版本已切换，新任务将使用此版本。' }) }
 async function openReport(id:string) { await action(async () => { report.value=await api.report(id); roundIndex.value=0; reportOpen.value=true }) }
 async function cancel(id?:string, source?:'manual'|'schedule'|'error_code') { await action(async () => { await api.cancel(id,source); await refreshJobs() }) }
@@ -259,7 +304,7 @@ async function retryDisable(id:string) { await action(async () => { await api.re
 const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
 const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
-const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
+const canMoveGroup = (a: Account, id: string) => accountsReady.value && a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
 async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: string) {
   await action(async () => {
     const { moved } = await api.moveAccountGroup(a.id, group)
@@ -269,7 +314,7 @@ async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: st
   })
 }
 async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
-onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{clock.value=Date.now()},1000); await load(); schedulePoll(0) })
+onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{clock.value=Date.now()},1000); await Promise.allSettled([loadBootstrap(), loadAccounts()]) })
 onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
 </script>
 
@@ -282,9 +327,12 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       <span v-if="banks" class="bank-chip" :title="`指纹库提交 ${banks.active.commit}`"><Fingerprint :size="14" aria-hidden="true" />指纹库 <code class="mono">{{ banks.active.commit.slice(0,7) }}</code><span aria-hidden="true">·</span>{{ banks.active.models.length }} 个模型</span>
     </header>
 
-    <div v-if="error" class="notice tone-danger flash" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ error }}</span><button type="button" class="flash-close" aria-label="关闭错误提示" @click="error=''"><X :size="15" /></button></div>
+    <div v-if="error && error !== accountsError" class="notice tone-danger flash" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ error }}</span><button type="button" class="flash-close" aria-label="关闭错误提示" @click="error=''"><X :size="15" /></button></div>
     <div v-if="notice" class="notice tone-success flash" role="status"><CircleCheck :size="16" aria-hidden="true" /><span>{{ notice }}</span><button type="button" class="flash-close" aria-label="关闭提示" @click="notice=''"><X :size="15" /></button></div>
-    <p v-if="loading" class="loading-line">正在读取账户与插件配置…</p>
+    <p v-if="loading" class="loading-line" role="status">正在读取插件配置…</p>
+    <div v-if="bootstrapError" class="notice tone-danger flash" role="alert"><span>{{ bootstrapError }}</span><ZButton size="small" @click="loadBootstrap">重试读取配置</ZButton></div>
+    <p v-if="accountsLoading" class="loading-line" role="status">正在读取账户列表…</p>
+    <div v-if="accountsError" class="notice tone-danger flash" role="alert"><span>账户列表未更新：{{ accountsError }}</span><ZButton size="small" :disabled="busy" @click="action(loadAccounts)">重试读取账户</ZButton></div>
 
     <template v-if="tab==='accounts'">
       <section class="overview" aria-label="账户概览">
@@ -334,8 +382,8 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <ZSelect v-model="resultFilter" class="list-filter" :options="resultOptions" aria-label="检测结果筛选" @change="queueOnly=false" />
           </div>
           <div class="list-actions">
-            <ZButton :disabled="busy" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
-            <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
+            <ZButton :disabled="busy || accountsLoading" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
+            <ZButton type="primary" :disabled="busy || !accountsReady || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
           </div>
         </div>
         <div v-if="activeJobs" class="queue-bar">
@@ -347,13 +395,13 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </span>
         </div>
         <div class="selection-bar">
-          <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
+          <ZCheckbox :model-value="allPage" :disabled="!accountsReady || !pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
           <span class="selection-count">已选 <b>{{ chosen.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
-          <ZButton v-if="selected.length" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
+          <ZButton v-if="selected.length" :disabled="!accountsReady" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
           <ZButton v-if="resultFilter || queueOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false">清除结果筛选</ZButton>
         </div>
-        <ZTable :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
-          <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="!canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
+        <ZTable :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading || accountsLoading" empty-text="没有匹配的账户">
+          <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="!accountsReady || !canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
@@ -378,7 +426,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </template>
           <template #actions="{row}">
             <div class="row-actions">
-              <ZButton size="small" :disabled="!canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
+              <ZButton size="small" :disabled="!accountsReady || !canDetect(row) || busy" @click="openSubmit([row.id])">检测</ZButton>
               <ZButton v-if="config?.normalGroupId" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
               <ZButton v-if="config?.targetGroupId" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton>
@@ -389,7 +437,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       </section>
     </template>
 
-    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :groups="allGroups" :selected="selected" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
+    <Settings v-if="tab==='settings' && config && banks" :key="settingsKey" :config="config" :revision="revision" :banks="banks" :keys="keys" :accounts="accounts" :accounts-ready="accountsReady" :groups="allGroups" :selected="selected" :next-due="nextDue" :schedule-error="scheduleError" :error-trigger="errorTrigger" :busy="busy" @save="save" @bank="bank" @error="error=$event" />
 
     <template v-if="tab==='history'">
       <section class="overview overview-history" aria-label="检测记录概览">
@@ -471,7 +519,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <div v-if="config?.autoMoveGroup" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
-      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="submit">加入检测队列</ZButton></template>
+      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :disabled="!canSubmit" :loading="busy" @click="submit">加入检测队列</ZButton></template>
     </ZDialog>
 
     <ZDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
