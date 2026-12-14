@@ -165,7 +165,11 @@ PLAYWRIGHT_BROWSERS_PATH=.cache/browser-bin UI_DIST=/path/to/dist UI_SHOTS=/path
 | POST | `api/retry-disable` / `api/retry-group` | `{id}` 重试关闭调度或移组 |
 | POST | `api/banks/check` / `api/banks/apply` / `api/banks/rollback` / `api/banks/builtin` | 检查、应用、回退或恢复内置库 |
 
-1.14.0 起，`api/bootstrap`、`api/jobs` 与 `api/progress` 附带 `errorTrigger` 请求日志触发状态（最近读取、最近命中、累计触发次数与读取错误）。
+`api/bootstrap`、`api/jobs` 与 `api/progress` 附带 `errorTrigger` 请求错误触发状态。`mode: "realtime_with_log_fallback"` 表示实时错误事件触发并保留日志轮询补漏；`receivedAt: number | null` 为最近一批实时错误进入触发处理的时间（繁忙时晚于事件实际到达时间），`checkedAt: number | null` 保持原意，表示最近补漏读取时间，两者均为毫秒时间戳。`matchedAt`、`matchedAccount`、`matchedCode`、`matchedTotal` 继续描述最近命中与累计触发，`error` 展示错误信息。
+
+实时事件来自请求 attempt 中间件与 observer，收到后尽快按现有错误码、账户筛选、去重和冷却规则入检测队列；后台维护繁忙时暂存事件，检测仍由队列按调度、并发和预算执行。后台 poll 约每 30 秒继续读取 `/api/admin/operations/errors` 补漏，保留原时间窗：首次回看 15 分钟、回读最近 5 分钟、停机后最多补读 60 分钟，每次最多 10 页、每页 50 条。前端分别展示事件接收和补漏读取时间，不将事件接收时间解释为检测执行时间。
+
+正常升级时，宿主为目标版本新增的能力生成默认绑定，包含 attempt 中间件及 observer 的 `request_completed`、`websocket_response` 事件。集成验证仍应核对 CPR 插件高级设置中的这些绑定均已启用，尤其检查曾手动关闭已有能力或使用历史绑定快照的实例；清单声明能力与实例绑定生效是两个检查项。observer 的事件队列有容量上限，繁忙时可能丢弃事件，日志补漏用于覆盖可读取时间窗内的遗漏，并非无丢失保证。
 
 1.10.0 起，大列表响应附带 `pagination: {field, nextOffset, snapshot}`，单页预算为 768 KiB。后续请求保留原查询参数，并附加 `pageOffset` 与 `pageSnapshot`；`nextOffset=null` 表示结束。快照变化返回 HTTP 409 和 `error.code=pagination_changed`，客户端应放弃部分数据并从头读取。`frontend/src/api.ts` 已实现完整合并和有限重读，写操作不会因分页自动重试。
 

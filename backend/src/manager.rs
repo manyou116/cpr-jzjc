@@ -48,6 +48,8 @@ pub struct Control {
 pub struct TriggerStatus {
     pub since: Option<u64>,
     pub checked_at: Option<u64>,
+    /// Latest real-time error delivered to the detection queue processor.
+    pub received_at: Option<u64>,
     pub error: Option<String>,
     pub matched_at: Option<u64>,
     pub matched_account: Option<String>,
@@ -61,6 +63,17 @@ const TRIGGER_OVERLAP_MS: u64 = 5 * 60 * 1000;
 const TRIGGER_LOOKBACK_MS: u64 = 15 * 60 * 1000;
 const TRIGGER_MAX_LOOKBACK_MS: u64 = 60 * 60 * 1000;
 const TRIGGER_SEEN_LIMIT: usize = 1024;
+
+// A real-time callback and the persisted operations log describe the same
+// failure with different entry IDs. Deduplicate their shared request/account.
+fn trigger_request_key(record: &host::RequestLog, code: &TriggerCode) -> Option<String> {
+    Some(format!(
+        "request-account-code:{}:{}:{code}",
+        record.request_id.as_deref()?,
+        record.account_id.as_deref()?
+    ))
+}
+
 impl Default for Control {
     fn default() -> Self {
         let b = banks::builtin();
@@ -95,6 +108,7 @@ pub struct Manager {
     last_job_source: Option<String>,
     /// Host instance ID, used to ignore this plugin's own probe failures.
     pub instance_id: String,
+    pub realtime_inbox: Option<Arc<crate::realtime::Inbox>>,
 }
 impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
@@ -110,6 +124,7 @@ impl Manager {
             request_window: std::time::Duration::ZERO,
             last_job_source: None,
             instance_id: String::new(),
+            realtime_inbox: None,
         }
     }
     /// Shared with the RPC layer so an interrupted maintenance callback can
@@ -120,6 +135,9 @@ impl Manager {
     pub async fn save(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         self.version =
             Some(host::state_put(host, "control", "main", &self.control, self.version).await?);
+        if let Some(inbox) = &self.realtime_inbox {
+            inbox.overload.configure(&self.control.config);
+        }
         self.publish(None);
         Ok(())
     }
@@ -434,6 +452,10 @@ impl Manager {
         self.control.config = config;
         self.control.config_revision += 1;
         self.save(host).await?;
+        if let Some(inbox) = &self.realtime_inbox {
+            inbox.overload.init(host).await;
+            inbox.overload.flush(host).await;
+        }
         // 调小保留条数后立即生效。
         self.prune(host).await
     }
@@ -1054,6 +1076,11 @@ impl Manager {
         self.load(host).await?;
         self.recover_interrupted(host).await?;
         self.prune(host).await?;
+        if let Some(inbox) = &self.realtime_inbox {
+            inbox.overload.init(host).await;
+            inbox.overload.flush(host).await;
+        }
+        self.consume_realtime(host).await?;
         self.poll_error_triggers(host).await?;
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.active() && self.progress.is_cancelled(&self.jobs[i].0.id) {
@@ -1104,6 +1131,9 @@ impl Manager {
         }
         let mut visited = BTreeSet::new();
         loop {
+            if self.remaining() >= std::time::Duration::from_secs(8) {
+                self.consume_realtime(host).await?;
+            }
             // Finish confirmed actions before dispatching another account. A
             // completed action is persisted before the next one starts.
             if let Some(i) = self
@@ -1265,7 +1295,14 @@ impl Manager {
         Ok(())
     }
 
-    /// Poll CPR's request error log and enqueue the normal detection workflow
+    async fn consume_realtime(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        if let Some(inbox) = self.realtime_inbox.clone() {
+            inbox.consume(self, host).await?;
+        }
+        Ok(())
+    }
+
+    /// Poll CPR's request error log as a fallback and enqueue the normal detection workflow
     /// for accounts whose configured status or error code was observed. Failures to
     /// read the log are recorded for the page but never stop other work.
     async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
@@ -1298,8 +1335,36 @@ impl Manager {
                 return Ok(());
             }
         };
-        self.control.error_trigger.error = None;
         self.control.error_trigger.since = Some(started);
+        self.consume_error_records(host, records, started, previous_error, previous_since)
+            .await
+    }
+
+    /// Process errors delivered by the request path without waiting for a poll.
+    pub async fn process_error_triggers(
+        &mut self,
+        host: &HostClient,
+        records: Vec<host::RequestLog>,
+    ) -> Result<(), PluginFault> {
+        if self.control.config.trigger_error_codes.is_empty() || records.is_empty() {
+            return Ok(());
+        }
+        let previous_error = self.control.error_trigger.error.clone();
+        let since = self.control.error_trigger.since;
+        self.control.error_trigger.received_at = Some(now());
+        self.consume_error_records(host, records, now(), previous_error, since)
+            .await
+    }
+
+    async fn consume_error_records(
+        &mut self,
+        host: &HostClient,
+        records: Vec<host::RequestLog>,
+        started: u64,
+        previous_error: Option<String>,
+        previous_since: Option<u64>,
+    ) -> Result<(), PluginFault> {
+        self.control.error_trigger.error = None;
         let own_requests: BTreeSet<&str> = self
             .jobs
             .iter()
@@ -1321,6 +1386,13 @@ impl Manager {
                 .then(|| record.codes.iter().find(|c| codes.contains(c)))
                 .flatten()
                 .cloned();
+            if matched
+                .as_ref()
+                .and_then(|code| trigger_request_key(&record, code))
+                .is_some_and(|key| self.control.error_trigger_seen.contains(&key))
+            {
+                continue;
+            }
             fresh.push((record, matched));
         }
         drop(own_requests);
@@ -1344,11 +1416,11 @@ impl Manager {
             vec![]
         };
         let cooldown = u64::from(self.control.config.trigger_cooldown_minutes) * 60_000;
-        let mut candidates =
-            std::collections::BTreeMap::<String, (host::RequestLog, TriggerCode, String)>::new();
         for (record, matched) in fresh {
-            self.control.error_trigger_seen.push(record.key.clone());
-            let Some(code) = matched else { continue };
+            let Some(code) = matched else {
+                self.mark_trigger_seen(&record);
+                continue;
+            };
             let account = record
                 .account_id
                 .as_deref()
@@ -1372,6 +1444,7 @@ impl Manager {
                     && a.supported
                     && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
             }) else {
+                self.mark_trigger_seen(&record);
                 continue;
             };
             // One check per account: skip while any detection runs, and for
@@ -1383,6 +1456,7 @@ impl Manager {
                             && started.saturating_sub(j.created_at) < cooldown))
             });
             if busy {
+                self.mark_trigger_seen(&record);
                 continue;
             }
             let label = account
@@ -1390,21 +1464,16 @@ impl Manager {
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| account.name.clone());
-            candidates
-                .entry(account.id.clone())
-                .or_insert((record, code, label));
-        }
-        if self.control.error_trigger_seen.len() > TRIGGER_SEEN_LIMIT {
-            let keep_from = self.control.error_trigger_seen.len() - TRIGGER_SEEN_LIMIT;
-            self.control.error_trigger_seen.drain(..keep_from);
-        }
-        for (account_id, (record, code, label)) in candidates {
+            let account_id = account.id.clone();
             let request = format!("request-log-{}", &banks::hash(record.key.as_bytes())[..32]);
             match self
                 .submit(host, vec![account_id], &request, "error_code")
                 .await
             {
                 Ok(ids) => {
+                    // submit persists the job before this entry is acknowledged.
+                    // Other pending accounts remain replayable if this call ends.
+                    self.mark_trigger_seen(&record);
                     if let Some(i) = ids
                         .first()
                         .and_then(|id| self.jobs.iter().position(|(j, _)| &j.id == id))
@@ -1416,7 +1485,7 @@ impl Manager {
                             message: record.message,
                             observed_at: started,
                         });
-                        self.jobs[i].0.message = format!("请求日志出现 {code}，已自动排队检测");
+                        self.jobs[i].0.message = format!("请求出现 {code} 错误，已自动排队检测");
                         self.save_job(host, i).await?;
                     }
                     let status = &mut self.control.error_trigger;
@@ -1441,8 +1510,26 @@ impl Manager {
         }
         Ok(())
     }
+    fn mark_trigger_seen(&mut self, record: &host::RequestLog) {
+        self.control.error_trigger_seen.push(record.key.clone());
+        for code in record
+            .codes
+            .iter()
+            .filter(|code| self.control.config.trigger_error_codes.contains(code))
+        {
+            if let Some(key) = trigger_request_key(record, code) {
+                self.control.error_trigger_seen.push(key);
+            }
+        }
+        if self.control.error_trigger_seen.len() > TRIGGER_SEEN_LIMIT {
+            let drop_count = self.control.error_trigger_seen.len() - TRIGGER_SEEN_LIMIT;
+            self.control.error_trigger_seen.drain(..drop_count);
+        }
+    }
+
     pub fn trigger_status(&self) -> Value {
         let mut status = serde_json::to_value(&self.control.error_trigger).unwrap();
+        status["mode"] = json!("realtime_with_log_fallback");
         status["enabled"] = json!(!self.control.config.trigger_error_codes.is_empty());
         status["codes"] = json!(self.control.config.trigger_error_codes);
         status

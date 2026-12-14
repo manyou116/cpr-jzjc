@@ -209,7 +209,7 @@ pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
 }
 
 /// One failed upstream attempt or request read from the CPR error log.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RequestLog {
     /// Stable identity of the log entry, used for persistent deduplication.
     pub key: String,

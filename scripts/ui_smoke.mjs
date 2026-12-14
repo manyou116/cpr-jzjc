@@ -11,7 +11,7 @@ const fixture=JSON.parse(await readFile(resolve(root,'.cache/ui-fixture.json'),'
 // Expected top candidate comes from the fixture: it is whatever lm-detector scored for the mock reply.
 const topScore=fixture.report.rounds[0].score,topModel=topScore.prediction.replace(/[.]/g,'\\.'),topPercent=`${(topScore.probability*100).toFixed(1)}%`.replace('.','\\.')
 fixture.themes=Object.fromEntries(['light','dark'].map(name=>[name,createThemeVars(createTheme({scheme:name}).tokens)]))
-const browser=await chromium.launch({headless:true,args:['--no-sandbox']})
+const browser=await chromium.launch({channel:process.env.UI_BROWSER_CHANNEL,headless:true,args:['--no-sandbox']})
 try {
   const page=await browser.newPage({viewport:{width:1440,height:1050}})
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
@@ -37,6 +37,11 @@ try {
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
       else if(input.path==='api/report')result=f.report
+      else if(input.path==='api/overload'){
+        f.avoidance ??= [{accountId:'acct-test',level:2,lastAt:Date.now(),until:Date.now()+300000}]
+        if(input.body){const action=JSON.parse(input.body);if(action.action==='release')f.avoidance[0].until=Date.now();else if(action.action==='reset')f.avoidance=[]}
+        result={accounts:f.avoidance,error:null}
+      }
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
       else if(input.path==='api/config'){const data=JSON.parse(input.body);b.config=data.config;b.configRevision++;result={config:data.config,revision:b.configRevision}}
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
@@ -62,6 +67,15 @@ try {
   const saveDraft=page.getByRole('button',{name:'保存全部参数'})
   await saveDraft.waitFor()
   assert.ok(await saveDraft.isDisabled())
+  const avoid=page.getByRole('region',{name:'过载自动回避',exact:true})
+  const avoidSwitch=avoid.getByRole('switch')
+  await avoid.locator('label').filter({has:page.getByRole('switch')}).click();assert.equal(await avoidSwitch.isChecked(),false)
+  await avoid.locator('label').filter({has:page.getByRole('switch')}).click();assert.equal(await avoidSwitch.isChecked(),true)
+  await avoid.getByText('查看回避列表',{exact:true}).click()
+  await avoid.getByText('解除本次回避',{exact:true}).click()
+  await avoid.locator('td').filter({hasText:'已解除或到期'}).waitFor()
+  await avoid.getByText('重置等级',{exact:true}).click()
+  await avoid.getByText('暂无过载回避记录。',{exact:true}).waitFor()
   const zone=page.getByLabel('时区',{exact:true})
   await zone.fill('Asia/Tokyo')
   await page.locator('form.settings').evaluate(form=>form.requestSubmit())
@@ -89,12 +103,12 @@ try {
   assert.deepEqual(await page.locator('.trigger-tile .code-chip').allTextContents(),['server_is_overloaded'])
   await page.evaluate(()=>{
     const f=window.__fixture
-    f.bootstrap.errorTrigger={enabled:true,codes:[503,429],since:Date.now()-60000,checkedAt:Date.now()-20000,error:null,matchedAt:Date.now()-180000,matchedAccount:'user@example.com',matchedCode:503,matchedTotal:2}
+    f.bootstrap.errorTrigger={enabled:true,mode:'realtime_with_log_fallback',receivedAt:Date.now()-10000,codes:[503,429],since:Date.now()-60000,checkedAt:Date.now()-20000,error:null,matchedAt:Date.now()-180000,matchedAccount:'user@example.com',matchedCode:503,matchedTotal:2}
     document.dispatchEvent(new Event('visibilitychange'))
   })
   await page.locator('.trigger-tile').filter({hasText:'累计触发 2 次'}).waitFor({timeout:2500})
   const triggerText=(await page.locator('.trigger-tile').innerText()).replace(/\s+/g,' ')
-  assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近检查 刚刚/)
+  assert.match(triggerText,/监听中/);assert.match(triggerText,/503 429/);assert.match(triggerText,/最近补漏读取 刚刚/);assert.match(triggerText,/最近实时事件 刚刚/);assert.match(triggerText,/实时事件 \+ 日志补漏/)
   assert.match(triggerText,/最近命中 user@example\.com · 503 · 3 分钟前/)
   await page.evaluate(()=>{window.__fixture.bootstrap.errorTrigger.error='读取请求错误日志失败：模拟错误';document.dispatchEvent(new Event('visibilitychange'))})
   await page.locator('.trigger-tile .text-warning').filter({hasText:'读取请求错误日志失败：模拟错误'}).waitFor({timeout:2500})
@@ -256,8 +270,8 @@ try {
     await page.keyboard.press('Escape')
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
-  await toggleOptions('日志触发订阅筛选',['team','free'])
-  await toggleOptions('日志触发分组筛选',['测试组','降智隔离组'])
+  await toggleOptions('错误触发订阅筛选',['team','free'])
+  await toggleOptions('错误触发分组筛选',['测试组','降智隔离组'])
   await toggleOptions('定时订阅筛选',['plus','pro'])
   await toggleOptions('定时分组筛选',['未分组','测试组'])
   for(const [label,value] of [['低置信度复测阈值（%）','20'],['降智判定阈值（%）','90'],['连续确认轮数','1'],['低置信度额外复测次数','1'],['失败后重试（次）','4'],['复测与失败重试间隔（秒）','10']]) {
@@ -361,7 +375,7 @@ try {
   await assertNoUsage()
   const triggerBlock=reportDialog.getByRole('region',{name:'触发来源',exact:true})
   assert.match((await triggerBlock.innerText()).replace(/\s+/g,' '),/触发来源 HTTP 503 2 分钟前观察到 请求 ID req-trigger-503 错误信息 upstream connect error/)
-  assert.equal(await reportDialog.locator('.rpt-who .src-pill').innerText(),'日志触发 503')
+  assert.equal(await reportDialog.locator('.rpt-who .src-pill').innerText(),'错误触发 503')
   assert.equal(await reportDialog.locator('.rpt-verdict .pill').innerText(),'未降智')
   assert.equal(await reportDialog.locator('.rpt-status').count(),0)
   assert.match((await reportDialog.locator('.rpt-verdict').innerText()).replace(/\s+/g,' '),new RegExp(`最高候选 ${topModel} 置信度 ${topPercent}`))
@@ -476,20 +490,20 @@ try {
   await page.getByText('检测已加入后台队列，离开页面后仍会继续。').waitFor()
   await page.getByRole('button',{name:'停止自动队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'schedule'})
-  assert.equal(await page.getByRole('button',{name:'停止日志触发队列',exact:true}).count(),0)
+  assert.equal(await page.getByRole('button',{name:'停止错误触发队列',exact:true}).count(),0)
   await page.evaluate(()=>{
     const f=window.__fixture,j={...f.bootstrap.jobs.find(j=>j.source==='manual')}
     delete j.progress
     f.bootstrap.jobs.unshift({...j,id:'trigger-ui',source:'error_code',triggerCode:503,status:'queued',verdict:'',prediction:null,probability:null,message:'请求日志出现 503，已自动排队检测',createdAt:Date.now(),finishedAt:null})
     f.revision++;document.dispatchEvent(new Event('visibilitychange'))
   })
-  await page.locator('.detection-source').filter({hasText:/^日志触发 503$/}).waitFor({timeout:2500})
+  await page.locator('.detection-source').filter({hasText:/^错误触发 503$/}).waitFor({timeout:2500})
   await page.locator('.live-progress').filter({hasText:'请求日志出现 503，已自动排队检测'}).waitFor()
-  assert.match((await page.locator('.queue-bar').innerText()).replace(/\s+/g,' '),/日志触发 1/)
-  await page.getByRole('button',{name:'停止日志触发队列',exact:true}).click()
+  assert.match((await page.locator('.queue-bar').innerText()).replace(/\s+/g,' '),/错误触发 1/)
+  await page.getByRole('button',{name:'停止错误触发队列',exact:true}).click()
   assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.filter(c=>c.path==='api/cancel').at(-1).body)),{source:'error_code'})
   await page.getByRole('button',{name:'检测历史',exact:true}).click()
-  await page.locator('.detection-source').filter({hasText:/^日志触发 503$/}).waitFor()
+  await page.locator('.detection-source').filter({hasText:/^错误触发 503$/}).waitFor()
   await page.locator('.detection-source').filter({hasText:/^定时$/}).waitFor()
   await page.locator('.detection-source').filter({hasText:/^手动$/}).waitFor()
   await page.screenshot({path:resolve(shots,'history.png'),fullPage:true})

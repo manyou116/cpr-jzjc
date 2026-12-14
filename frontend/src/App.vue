@@ -59,7 +59,7 @@ const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' &
 const scheduledJobs = computed(() => jobs.value.filter(j => j.source === 'schedule' && active(j)).length)
 const triggeredJobs = computed(() => jobs.value.filter(j => j.source === 'error_code' && active(j)).length)
 const runningJobs = computed(() => jobs.value.filter(j => j.status === 'running').length)
-const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
+const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['错误触发', triggeredJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
 const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported).length)
 const disabledCount = computed(() => accounts.value.filter(a => !a.enabled).length)
 const degradedCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'degraded').length)
@@ -111,7 +111,7 @@ const triggerTone = computed<Tone>(() => !errorTrigger.value?.enabled ? 'neutral
 const isActive = (s: string) => ['queued','running'].includes(s)
 const shownVerdict = (j: Job | Report) => isActive(j.status) || j.status !== 'completed' ? j.status : j.verdict
 const verdictTone = (v: string): Tone => ({ degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,Tone>)[v] || 'neutral'
-const sourceLabel = (source?: string, code?: TriggerCode | null) => source === 'schedule' ? '定时' : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
+const sourceLabel = (source?: string, code?: TriggerCode | null) => source === 'schedule' ? '定时' : source === 'error_code' ? `错误触发${code ? ` ${code}` : ''}` : '手动'
 const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []))
 
 const history = computed(() => jobs.value.filter(j => (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
@@ -358,11 +358,13 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <span v-if="scheduleError" class="ov-foot text-warning" :title="scheduleError">{{ scheduleError }}</span>
         </div>
         <div class="ov-tile ov-status trigger-tile" :class="`tone-${triggerTone}`">
-          <span class="ov-head"><span class="ov-icon"><Zap :size="15" /></span><span class="ov-label">日志触发</span><span v-if="errorTrigger?.enabled" class="pill dot" :class="`tone-${triggerTone}`">{{ errorTrigger.error ? '异常' : '监听中' }}</span></span>
+          <span class="ov-head"><span class="ov-icon"><Zap :size="15" /></span><span class="ov-label">请求错误触发</span><span v-if="errorTrigger?.enabled" class="pill dot" :class="`tone-${triggerTone}`">{{ errorTrigger.error ? '异常' : '监听中' }}</span></span>
           <template v-if="errorTrigger?.enabled">
-            <span class="ov-value ov-codes" title="请求日志出现这些错误码时自动检测对应账户"><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
+            <span class="ov-value ov-codes" title="实时错误事件命中后排队检测，约每 30 秒读取日志补漏；繁忙时暂存事件，检测仍需队列调度"><span v-for="c in errorTrigger.codes" :key="c" class="code-chip mono">{{ c }}</span></span>
             <span v-if="errorTrigger.error" class="ov-foot text-warning" :title="errorTrigger.error"><TriangleAlert :size="12" aria-hidden="true" /> {{ errorTrigger.error }}</span>
-            <span v-else class="ov-foot" :title="errorTrigger.checkedAt ? `最近检查：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近检查 ${when(errorTrigger.checkedAt)}` : '等待首次检查' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
+            <span class="ov-foot">{{ errorTrigger.mode === 'realtime_with_log_fallback' ? '实时事件 + 日志补漏' : '—' }} · 累计触发 <b>{{ errorTrigger.matchedTotal }}</b> 次</span>
+            <span class="ov-foot" :title="errorTrigger.receivedAt ? `最近实时事件处理时间：${date(errorTrigger.receivedAt)}` : undefined">{{ errorTrigger.receivedAt ? `最近实时事件 ${when(errorTrigger.receivedAt)}` : '尚未收到实时事件' }}</span>
+            <span class="ov-foot" :title="errorTrigger.checkedAt ? `最近补漏读取：${date(errorTrigger.checkedAt)}` : undefined">{{ errorTrigger.checkedAt ? `最近补漏读取 ${when(errorTrigger.checkedAt)}` : '等待首次补漏读取' }}</span>
             <span class="ov-foot" :title="errorTrigger.matchedAt ? `最近命中：${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}` : undefined">{{ errorTrigger.matchedAt ? `最近命中 ${errorTrigger.matchedAccount || '—'} · ${errorTrigger.matchedCode} · ${when(errorTrigger.matchedAt)}` : '暂无命中记录' }}</span>
           </template>
           <template v-else>
@@ -391,7 +393,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <span class="queue-actions">
             <ZButton v-if="manualJobs" size="small" :disabled="busy" @click="cancel(undefined,'manual')"><template #icon><Square :size="12" /></template>停止手动队列</ZButton>
             <ZButton v-if="scheduledJobs" size="small" :disabled="busy" @click="cancel(undefined,'schedule')"><template #icon><Square :size="12" /></template>停止自动队列</ZButton>
-            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止日志触发队列</ZButton>
+            <ZButton v-if="triggeredJobs" size="small" :disabled="busy" @click="cancel(undefined,'error_code')"><template #icon><Square :size="12" /></template>停止错误触发队列</ZButton>
           </span>
         </div>
         <div class="selection-bar">

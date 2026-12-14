@@ -124,6 +124,9 @@ pub struct Config {
     /// Minimum minutes between two log-triggered checks of one account.
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
+    pub overload_enabled: bool,
+    pub overload_minutes: [u32; 4],
+    pub overload_reset_minutes: u32,
     pub aliases: BTreeMap<String, String>,
     pub low_confidence_percent: f64,
     pub degraded_percent: f64,
@@ -179,6 +182,9 @@ impl Default for Config {
             trigger_plans: vec![],
             trigger_groups: vec![],
             trigger_cooldown_minutes: default_trigger_cooldown(),
+            overload_enabled: true,
+            overload_minutes: [1, 5, 15, 30],
+            overload_reset_minutes: 30,
             aliases: BTreeMap::new(),
             low_confidence_percent: 20.0,
             degraded_percent: 90.0,
@@ -274,6 +280,15 @@ impl Config {
             || self.trigger_error_codes.iter().any(|code| !code.is_valid())
         {
             return Err("请求日志触发支持 100–599 的 HTTP 状态码或上游错误码，最多 32 项".into());
+        }
+        if !self.overload_minutes.is_sorted()
+            || self
+                .overload_minutes
+                .iter()
+                .any(|m| !(1..=1440).contains(m))
+            || !(1..=1440).contains(&self.overload_reset_minutes)
+        {
+            return Err("四级过载回避时间须递增或相等，回避和稳定时间均须为 1–1440 分钟".into());
         }
         if self.trigger_cooldown_minutes > 1440 {
             return Err("日志触发冷却时间须为0至1440分钟".into());

@@ -78,6 +78,11 @@ class Host:
         command=[str(binary)]
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
+        if protocol_version >= 7:
+            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['attempt'],
+                'inputFormats':['openai'],'outputFormats':['openai'],'omitBodyAt':['attempt']}
+            contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
+            contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
         ready,_,_=self.receive();assert ready['type']=='ready',ready
         self.call_budgets=ready.get('call_budgets',{})
@@ -122,10 +127,11 @@ class Host:
                 self.pending_callbacks[meta['id']]=meta['parent_id']
             return meta,json.loads(body[r:r+d]) if d else None,body[r+d:]
 
-    def call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000):
+    def call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000,context_overrides=None):
         i=self.sequence;self.sequence+=2
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
+        context.update(context_overrides or {})
         self.send({'type':'call','id':i,'method':method,'context':context},params or {},payload)
         while True:
             meta,data,body=self.receive()
@@ -1126,6 +1132,338 @@ class Integration(unittest.TestCase):
                'clientStatusCode':None,'upstreamStatusCode':None,'providerErrorCode':'server_is_overloaded','requestKind':None,'subagentKind':None,
                'message':'OpenAI upstream failure: kind=upstream_capacity_unavailable, status=503','metadata':{'source':source}}
         entry.update(fields);self.host.error_logs.append(entry);return entry
+    def realtime_error(self,request='live-error',account='acct-test',code='server_is_overloaded',event_id=None,provider='openai'):
+        data={'event_id':event_id or request,'request_id':request,'config_revision':1,'operation':'generate',
+              'protocol':'openai','provider':provider,'attempt_index':0,'sequence':1,'payload_included':True,
+              'account_id':account,'event_type':'error'}
+        return self.host.call('observer.observe',{'event':'websocket_response','data':data},
+                              raw({'type':'error','error':{'code':code}}),stage='observation',timeout_ms=2000,
+                              context_overrides={'request_id':request,'account_id':account})
+
+    def overload_schedule(self,accounts=('acct-test','acct-other'),provider='openai'):
+        candidates=[{'account_id':account,'session_bound':False,'role':'ordinary','available':True,
+                     'weight':100,'in_flight':0,'maximum_concurrency':4} for account in accounts]
+        result,body=self.host.call('policy.schedule_account',{'request_id':'schedule-live','attempt_index':1,
+            'provider':provider,'model':'gpt-6.1-sol','candidates':candidates},stage='scheduling',timeout_ms=2000,
+            context_overrides={'request_id':'schedule-live'})
+        self.assertEqual(body,b'')
+        return result
+
+    def overload_rows(self):
+        status=self.host.request('api/overload')
+        self.assertIsNone(status['error'])
+        for row in status['accounts']:
+            self.assertTrue({'accountId','level','until','lastAt'} <= row.keys())
+            self.assertIsInstance(row['until'],int);self.assertIsInstance(row['lastAt'],int)
+        return {row['accountId']:row for row in status['accounts']}
+
+    def test_overload_defaults_and_config_validation(self):
+        cfg=self.host.request('api/bootstrap')['config']
+        self.assertTrue(cfg['overloadEnabled'])
+        self.assertEqual(cfg['overloadMinutes'],[1,5,15,30])
+        self.assertEqual(cfg['overloadResetMinutes'],30)
+        for invalid in ([0,5,15,30],[1,5,15,1441],[5,1,15,30]):
+            b=self.host.request('api/bootstrap');c=b['config'];c['overloadMinutes']=invalid
+            self.host.request('api/config',{'config':c,'revision':b['configRevision']},ok=False)
+        accepted=self.config(overloadMinutes=[1,1,1440,1440])
+        self.assertEqual(accepted['overloadMinutes'],[1,1,1440,1440])
+
+    def test_overload_immediate_scheduler_filter_independent_of_detection(self):
+        self.config(triggerErrorCodes=[],triggerPlans=['pro'],triggerGroups=['group-degraded'],triggerCooldownMinutes=1440)
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        before=int(time.time()*1000)
+        self.realtime_error('overload-immediate')
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate_filtered','exclude_account_ids':['acct-test']})
+        self.assertEqual(self.overload_schedule(('acct-test',)),{'decision':'delegate_filtered','exclude_account_ids':['acct-test']})
+        self.assertEqual(self.overload_schedule(('acct-other',)),{'decision':'delegate'})
+        row=self.overload_rows()['acct-test']
+        self.assertEqual(row['level'],1)
+        self.assertGreaterEqual(row['lastAt'],before)
+        self.assertGreaterEqual(row['until'],before+60000)
+        self.assertLessEqual(row['until'],int(time.time()*1000)+61000)
+        self.assertEqual(self.host.error_log_queries,[])
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+
+    def test_overload_disabled_does_not_filter(self):
+        self.config(overloadEnabled=False,triggerErrorCodes=[])
+        self.realtime_error('disabled-overload')
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        self.config(overloadEnabled=True)
+        self.realtime_error('enabled-overload')
+        self.assertEqual(self.overload_schedule()['decision'],'delegate_filtered')
+        self.config(overloadEnabled=False)
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+
+    def test_overload_only_exact_openai_code_is_eligible(self):
+        self.config(triggerErrorCodes=[])
+        for code in ['slow_down','overloaded','upstream_unavailable']:
+            self.realtime_error('other-'+code,code=code)
+        self.realtime_error('other-provider',provider='xai')
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        self.assertEqual(self.overload_rows(),{})
+        self.realtime_error('actual-openai')
+        self.assertEqual(self.overload_schedule(provider='xai'),{'decision':'delegate'})
+        self.assertEqual(self.overload_schedule()['decision'],'delegate_filtered')
+
+    def test_overload_same_wave_does_not_extend_or_raise_level(self):
+        self.config(triggerErrorCodes=[])
+        self.realtime_error('wave-first')
+        first=self.overload_rows()['acct-test']
+        self.realtime_error('wave-first',event_id='duplicate-observation')
+        self.realtime_error('wave-concurrent')
+        after=self.overload_rows()['acct-test']
+        self.assertEqual(after['level'],first['level'])
+        self.assertEqual(after['until'],first['until'])
+
+    def test_overload_release_preserves_level_reset_clears(self):
+        self.config(triggerErrorCodes=[])
+        self.realtime_error('level-one')
+        status=self.host.request('api/overload',{'accountId':'acct-test','action':'release'})
+        self.assertIsNone(status['error'])
+        row=next(r for r in status['accounts'] if r['accountId']=='acct-test')
+        self.assertEqual(row['level'],1);self.assertLessEqual(row['until'],int(time.time()*1000))
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        self.realtime_error('level-two')
+        row=self.overload_rows()['acct-test'];self.assertEqual(row['level'],2)
+        self.assertGreater(row['until']-int(time.time()*1000),290000)
+        status=self.host.request('api/overload',{'accountId':'acct-test','action':'reset'})
+        self.assertIsNone(status['error']);self.assertEqual(status['accounts'],[])
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        self.realtime_error('reset-level-one')
+        self.assertEqual(self.overload_rows()['acct-test']['level'],1)
+        self.host.request('api/overload',{'accountId':'acct-test','action':'invalid'},ok=False)
+
+    def test_overload_restarts_restore_active_and_expired_accounts(self):
+        self.config(triggerErrorCodes=[])
+        self.realtime_error('persisted-overload')
+        before=self.overload_rows()['acct-test']
+        state=self.host.state;self.host.close();self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.assertEqual(self.overload_schedule()['decision'],'delegate_filtered')
+        self.assertEqual(self.overload_rows()['acct-test']['until'],before['until'])
+        self.host.close()
+        state[('control','overload-v1')]['value']['accounts']['acct-test']['until']=int(time.time()*1000)-1
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        self.realtime_error('after-expiry')
+        self.assertEqual(self.overload_rows()['acct-test']['level'],2)
+
+    def test_overload_attempt_preserves_fault_with_detection_disabled(self):
+        self.config(triggerErrorCodes=[])
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.middleware.next':
+                raise SimulatedFault('overload-original-sentinel',code='upstream',http_status=503,
+                    details={'provider':{'code':'server_is_overloaded'}})
+            return original(method,p,body)
+        self.host.callback=callback
+        with self.assertRaisesRegex(AssertionError,'overload-original-sentinel'):
+            self.realtime_attempt('overload-attempt')
+        self.assertEqual(self.overload_schedule()['decision'],'delegate_filtered')
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+        self.assertEqual(self.host.error_log_queries,[])
+
+    def test_overload_memory_filter_survives_failed_persistence(self):
+        self.config(triggerErrorCodes=[])
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.middleware.next':
+                raise SimulatedFault('overload-original-sentinel',code='upstream',http_status=503,
+                    details={'provider':{'code':'server_is_overloaded'}})
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.fail_put=lambda key,value:key==('control','overload-v1')
+        with self.assertRaisesRegex(AssertionError,'overload-original-sentinel'):
+            self.realtime_attempt('overload-storage-failure')
+        self.assertEqual(self.overload_schedule()['decision'],'delegate_filtered')
+        self.host.fail_put=None
+
+    def test_overload_while_probe_running_filters_without_manager_lock(self):
+        self.config(triggerErrorCodes=[])
+        self.submit();original=self.host.callback;observed=[]
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and not observed:
+                observed.append(True)
+                started=time.monotonic()
+                self.realtime_error('overload-while-busy')
+                self.assertEqual(self.overload_schedule()['decision'],'delegate_filtered')
+                self.assertLess(time.monotonic()-started,1.5)
+            return original(method,p,body)
+        self.host.callback=callback;self.host.tick()
+        self.assertTrue(observed)
+
+    def test_overload_normal_scheduler_hot_path_has_no_host_io(self):
+        self.config(triggerErrorCodes=[])
+        self.overload_schedule()  # Allow one-time state recovery before hot-path assertions.
+        original=self.host.callback;calls=[]
+        def callback(method,p,body):
+            calls.append(method)
+            return original(method,p,body)
+        self.host.callback=callback
+        for _ in range(5):self.assertEqual(self.overload_schedule(),{'decision':'delegate'})
+        event={'event_id':'success-event','request_id':'successful-request','config_revision':1,
+               'operation':'generate','provider':'openai','account_id':'acct-test','completed_at_ms':int(time.time()*1000),
+               'terminal':{'outcome':'succeeded','send_state':'sent','attempt_count':1},'usage':{}}
+        self.host.call('observer.observe',{'event':'request_completed','data':event},stage='observation',timeout_ms=2000,
+                       context_overrides={'request_id':'successful-request','account_id':'acct-test'})
+        self.assertEqual(calls,[])
+
+    def test_realtime_error_queues_without_maintenance_or_log_poll(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        self.host.fail_error_log=True
+        self.realtime_error()
+        result=self.host.request('api/jobs')
+        self.assertEqual(len(result['jobs']),1)
+        self.assertEqual(result['jobs'][0]['source'],'error_code')
+        self.assertEqual(result['jobs'][0]['triggerCode'],'server_is_overloaded')
+        self.assertEqual(result['jobs'][0]['status'],'queued')
+        self.assertEqual(self.host.error_log_queries,[])
+        self.assertEqual(result['errorTrigger']['mode'],'realtime_with_log_fallback')
+        self.assertIsNotNone(result['errorTrigger']['receivedAt'])
+
+    def test_realtime_error_scope_disabled_and_cooldown(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'],triggerPlans=['pro'],triggerCooldownMinutes=30)
+        self.realtime_error('scope-excluded')
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+        self.config(triggerPlans=[])
+        self.realtime_error('matched')
+        self.host.request('api/cancel',{'source':'error_code'})
+        self.realtime_error('cooldown')
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+        self.config(triggerErrorCodes=[])
+        self.realtime_error('disabled')
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+
+    def test_realtime_and_log_fallback_deduplicate_after_task_finishes(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'],triggerCooldownMinutes=0)
+        self.realtime_error('same-request')
+        self.host.request('api/cancel',{'source':'error_code'})
+        self.realtime_error('same-request',event_id='different-event')
+        self.error_log('ops-entry',requestId='same-request',source='ops_event')
+        self.host.tick()
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+        self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],1)
+
+    def test_realtime_unmatched_terminal_does_not_hide_later_overload(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'],triggerCooldownMinutes=0)
+        self.realtime_error('same-request',code='upstream_unavailable',event_id='generic')
+        self.realtime_error('same-request',event_id='original-code')
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+
+    def test_realtime_ignores_own_saved_probe_request(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'manual'})
+        self.host.tick()
+        job=self.host.request('api/jobs')['jobs'][0]
+        report=self.host.request('api/report?id='+job['id'])
+        own=report['attempts'][0]['requestId']
+        self.realtime_error(own)
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+        self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],0)
+
+    def realtime_attempt(self,request='attempt-live'):
+        return self.host.call('middleware.handle',{'body_omitted':True,'settings_sources':{},'settings':None,
+            'request_id':request,'client_key_id':'key-test','account_group_ids':[],
+            'mount':'attempt','attempt_index':1,'operation':'generate','protocol':'openai',
+            'endpoint':'/v1/responses','transport':'http_sse','provider':'openai','model':'gpt-6.1-sol',
+            'account_id':'acct-test','headers':[]},stage='attempt',
+            context_overrides={'request_id':request,'account_id':'acct-test','attempt_id':'attempt-1'})
+
+    def test_realtime_attempt_preserves_original_fault_and_queues(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        original=self.host.callback;calls=[]
+        def callback(method,p,body):
+            if method=='host.middleware.next':
+                calls.append(p)
+                self.assertEqual(p['body'],'preserve');self.assertEqual(body,b'')
+                raise SimulatedFault('original upstream sentinel',code='upstream',http_status=503,
+                                     details={'provider':{'code':'server_is_overloaded'}})
+            return original(method,p,body)
+        self.host.callback=callback
+        with self.assertRaisesRegex(AssertionError,'original upstream sentinel'):
+            self.realtime_attempt()
+        self.assertEqual(len(calls),1)
+        self.assertEqual(self.host.error_log_queries,[])
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(len(jobs),1);self.assertEqual(jobs[0]['triggerCode'],'server_is_overloaded')
+
+    def test_realtime_attempt_storage_fault_does_not_replace_upstream_fault(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.middleware.next':
+                raise SimulatedFault('original upstream sentinel',code='upstream',http_status=503,
+                                     details={'provider':{'code':'server_is_overloaded'}})
+            return original(method,p,body)
+        self.host.callback=callback
+        self.host.fail_put=lambda key,value:key==('control','realtime-inbox')
+        with self.assertRaisesRegex(AssertionError,'original upstream sentinel'):
+            self.realtime_attempt()
+        self.host.fail_put=None;self.host.tick()
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+
+    def test_realtime_callback_does_not_wait_for_running_probe(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        self.host.additional_accounts=[{'id':'acct-live','name':'live','provider':'openai','enabled':True,
+                                        'status':'normal','planType':'plus','groups':[]}]
+        self.submit();original=self.host.callback;observed=[]
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and not observed:
+                observed.append(time.monotonic())
+                self.realtime_error('during-probe',account='acct-live')
+                elapsed=time.monotonic()-observed[0]
+                self.assertLess(elapsed,1)
+                self.assertTrue(self.host.state[('control','realtime-inbox')]['value']['records'])
+            return original(method,p,body)
+        self.host.callback=callback;self.host.tick()
+        self.assertTrue(observed)
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(len([j for j in jobs if j['source']=='error_code' and j['accountId']=='acct-live']),1)
+
+    def test_realtime_storage_failure_keeps_memory_event_for_retry(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        self.host.fail_put=lambda key,value:key==('control','realtime-inbox')
+        self.realtime_error('temporary-storage-failure')
+        self.assertEqual(self.host.request('api/jobs')['jobs'],[])
+        self.host.fail_put=None
+        self.host.tick()
+        self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
+        self.assertEqual(self.host.error_logs,[])
+
+    def test_realtime_partial_batch_failure_does_not_ack_unsubmitted_accounts(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        accounts=[{'id':'acct-live','name':'live','provider':'openai','enabled':True,
+                   'status':'normal','planType':'plus','groups':[]}]
+        self.host.additional_accounts=accounts
+        self.host.state[('control','realtime-inbox')]={'version':1,'schema_version':1,'value':{'records':[
+            {'key':'batch-'+account,'request_id':'request-'+account,'account_id':account,
+             'account_name':None,'account_email':None,'codes':['server_is_overloaded'],
+             'plugin_instance':None,'message':'batch'} for account in ['acct-test','acct-live']]}}
+        self.host.fail_put=lambda key,value:key[0]=='jobs' and value.get('accountId')=='acct-live'
+        self.realtime_error('wake-up',code='ignored')
+        saved=self.host.state[('control','main')]['value']
+        self.assertEqual(len(saved['jobIds']),1)
+        self.assertFalse(any('acct-live' in key for key in saved['errorTriggerSeen']))
+        state=self.host.state;self.host.close()
+        self.host=Host(state=state);self.host.additional_accounts=accounts;self.addCleanup(self.host.close)
+        self.host.tick()
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual({j['accountId'] for j in jobs},{'acct-test','acct-live'})
+        self.assertEqual(len(jobs),2)
+
+    def test_realtime_durable_inbox_recovers_after_restart(self):
+        self.config(triggerErrorCodes=['server_is_overloaded'])
+        state=self.host.state
+        state[('control','realtime-inbox')]={'version':1,'schema_version':1,'value':{'records':[{
+            'key':'realtime:ws:pending','request_id':'pending-request','account_id':'acct-test',
+            'account_name':None,'account_email':None,'codes':['server_is_overloaded'],
+            'plugin_instance':None,'message':'实时捕获上游错误'}]}}
+        self.host.close();self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.host.tick()
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual(len(jobs),1)
+        self.assertEqual(jobs[0]['source'],'error_code')
+        self.assertEqual(state[('control','realtime-inbox')]['value']['records'],[])
+
     def test_request_log_filters_by_plan_and_group_before_queueing(self):
         self.config(triggerErrorCodes=[503],triggerPlans=['plus','PRO'],triggerGroups=['group-test','__ungrouped__'])
         self.host.memberships=['group-degraded','group-test']

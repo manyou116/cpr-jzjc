@@ -4,10 +4,13 @@ export interface Config {
   requestModel: string; keyId: string; temperature: number | null; reasoningEffort: string; maxOutputTokens: number; timeoutSeconds: number;
   degradedModels: string[]; degradeRule: 'degraded_model' | 'target_mismatch'; normalGroupId: string; aliases: Record<string, string>; lowConfidencePercent: number; degradedPercent: number; confirmationRounds: number;
   triggerErrorCodes: TriggerCode[]; triggerCooldownMinutes: number; triggerPlans: string[]; triggerGroups: string[];
+  overloadEnabled: boolean; overloadMinutes: number[]; overloadResetMinutes: number;
   lowConfidenceRetries: number; failureRetries: number; requestRejectedAction: 'continue' | 'disable'; retryDelaySeconds: number; autoDisable: boolean; autoMoveGroup: boolean; targetGroupId: string; retentionDays: number; retentionPerAccount: number;
   schedule: { enabled: boolean; kind: string; intervalMinutes: number; time: string; timezone: string; scope: string; accountIds: string[]; filter: Filter };
   autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; challengesPerRound: number;
 }
+export interface OverloadAccount { accountId: string; level: number; until: number; lastAt: number }
+export interface OverloadStatus { accounts: OverloadAccount[]; error: string | null }
 export interface Group { id: string; name: string }
 export interface Account { id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
 export interface Model { id: string; label: string; family: string }
@@ -17,7 +20,7 @@ export interface Progress { stage: string; stageStartedAt: number; updatedAt: nu
 export interface ProbeFailure { classification: string | null; code: string | null; retryAfterMs: number | null; httpStatus: number | null }
 export interface Job { failure?: ProbeFailure | null; progress?: Progress; nextAt?: number; roundAttempts?: number; attemptLimit?: number; attemptCount: number; id: string; accountId: string; accountName: string; source: string; status: string; verdict: string; message: string; createdAt: number; finishedAt: number | null; roundCount: number; sampleCount: number; consecutive: number; prediction: string | null; probability: number | null; bankHash: string | null; disableState: string; groupState: string; triggerCode?: TriggerCode | null }
 export interface TriggerSource { code: TriggerCode; requestId: string | null; message: string | null; observedAt: number }
-export interface ErrorTrigger { enabled: boolean; codes: TriggerCode[]; since: number | null; checkedAt: number | null; error: string | null; matchedAt: number | null; matchedAccount: string | null; matchedCode: TriggerCode | null; matchedTotal: number }
+export interface ErrorTrigger { mode: 'realtime_with_log_fallback'; receivedAt: number | null; enabled: boolean; codes: TriggerCode[]; since: number | null; checkedAt: number | null; error: string | null; matchedAt: number | null; matchedAccount: string | null; matchedCode: TriggerCode | null; matchedTotal: number }
 export interface Report { trigger?: TriggerSource; source?: string; createdAt?: number; finishedAt?: number | null; roundAttempts?: number; progress?: Progress; id: string; accountId: string; accountName: string; status: string; verdict: string; message: string; config: Config; bankHash: string; bankCommit: string; engineCommit: string; disableState: string; disableError: string | null; groupState: string; groupError: string | null; attempts: { requestId: string | null; at: number; error: string | null; diagnostics?: { kind: string; elapsedMs: number; receivedBytes: number; outputBytes?: number; reasoningBytes?: number; partial?: boolean; budgetMs: number | null; failure?: ProbeFailure } | null }[]; rounds: { number: number; verdict: string; finishedAt: number; score: { prediction: string; probability: number | null; decision?: string; rankingScore?: number | null; usedOutputs?: number; reason?: string; results: { model: string; label: string; family: string; probability: number | null; score?: number }[]; families: { family: string; display_name: string; probability: number }[] } }[] }
 export interface Bridge { version: number; theme: string; request(input: { method: string; path: string; query?: string; contentType?: string; body?: string }): Promise<{ status: number; contentType: string; body: ArrayBuffer }> }
 declare global { interface Window { codexProxyPlugin?: Bridge } }

@@ -11,6 +11,7 @@ import {
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { api, date, statusLabels } from '../api'
+import OverloadStatus from './OverloadStatus.vue'
 import type { Account, Banks, Config, ErrorTrigger, Group, TriggerCode } from '../types'
 
 const props = defineProps<{ config: Config; revision: number; banks: Banks; keys: { id: string; name: string }[]; accounts: Account[]; accountsReady: boolean; groups: Group[]; selected: string[]; nextDue: number | null; scheduleError: string | null; busy: boolean; errorTrigger?: ErrorTrigger }>()
@@ -20,6 +21,9 @@ const uid = useId()
 const id = (name: string) => `${uid}-${name}`
 
 function normalizeFilters(config: Config) {
+  config.overloadEnabled ??= true
+  config.overloadMinutes ??= [1, 5, 15, 30]
+  config.overloadResetMinutes ??= 30
   config.triggerPlans ??= []
   config.triggerGroups ??= []
   const filter = config.schedule.filter
@@ -48,6 +52,15 @@ const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
 const aliases = ref(aliasText(cfg.value))
 const codesText = ref(cfg.value.triggerErrorCodes.join(', '))
+const overloadMinutesText = ref(cfg.value.overloadMinutes.join(', '))
+watch(overloadMinutesText, text => { cfg.value.overloadMinutes = splitCodes(text).map(Number) }, { flush: 'sync' })
+const invalidOverload = computed(() => {
+  const parts = splitCodes(overloadMinutesText.value)
+  const minutes = cfg.value.overloadMinutes
+  if (parts.length !== 4 || parts.some(p => !/^\d+$/.test(p)) || minutes.some((n, i) => !Number.isInteger(n) || n < 1 || n > 1440 || (i > 0 && n < minutes[i - 1]!))) return '各级回避时长须为 1–1440 的整数，须填写四个等级，并按非递减顺序填写。'
+  if (!Number.isInteger(cfg.value.overloadResetMinutes) || cfg.value.overloadResetMinutes < 1 || cfg.value.overloadResetMinutes > 1440) return '稳定清零时间须为 1–1440 分钟的整数。'
+  return ''
+})
 const models = ref<string[]>([])
 const loadingModels = ref(false)
 const configFile = ref<HTMLInputElement>()
@@ -160,7 +173,9 @@ function useDefaults() {
   rulesNotice.value = '已填入默认规则，失败重试 4 次、请求拒绝后保留调度、监听过载错误码、冷却 30 分钟。保存后生效。'
 }
 function exportConfig() {
-  const data = { format: 'modeltrace-health-config', version: 1, pluginId: 'personal.modeltrace-health', config: props.config }
+  const savedConfig = clone(props.config)
+  normalizeFilters(savedConfig)
+  const data = { format: 'modeltrace-health-config', version: 1, pluginId: 'personal.modeltrace-health', config: savedConfig }
   exportedJson.value = JSON.stringify(data, null, 2) + '\n'
   // RS embeds this page with sandbox="allow-scripts", which blocks downloads.
   // Always expose the JSON so backup also works inside that isolated frame.
@@ -196,6 +211,7 @@ async function importConfig(event: Event) {
     normalizeFilters(cfg.value)
     aliases.value = aliasText(cfg.value)
     codesText.value = cfg.value.triggerErrorCodes.join(', ')
+    overloadMinutesText.value = cfg.value.overloadMinutes.join(', ')
     fileNotice.value = '配置已载入表单，请核对计量 Key、目标分组和定时范围，再保存。'
   } catch (e) { emit('error', (e as Error).message) }
   finally { importing.value = false; input.value = '' }
@@ -206,6 +222,7 @@ async function fetchModels() {
 }
 function save() {
   if (!props.accountsReady || props.busy || importing.value) return
+  if (invalidOverload.value) { emit('error', invalidOverload.value); return }
   if (invalidCodes.value.length) { emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
   if (!mapping) { emit('error', '模型别名每行须为 请求名称=指纹库模型ID'); return }
@@ -220,7 +237,7 @@ function save() {
     <header class="savebar" :class="{ floating: dirty }">
       <div class="savebar-text">
         <h2>检测参数</h2>
-        <p>手动与定时检测共用；保存后用于新任务，运行中的任务沿用原配置。</p>
+        <p>检测参数保存后用于新任务；过载回避设置保存后生效，运行中的检测沿用原配置。</p>
       </div>
       <div class="savebar-actions">
         <span aria-live="polite"><span v-if="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else class="saved"><Check :size="14" />已保存</span></span>
@@ -296,7 +313,7 @@ function save() {
         <div class="field span-all">
           <span class="field-label">请求被拒绝后的处理</span>
           <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
-          <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
+          <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或错误触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
         </div>
         <div class="field span-all">
           <label class="field-label" :for="id('aliases')">模型别名</label>
@@ -338,10 +355,32 @@ function save() {
       <div class="notice tone-warning block"><TriangleAlert :size="15" /><span>移组会用目标分组<b>替换</b>账户原有的全部分组。</span></div>
     </section>
 
-    <!-- 4. Request log trigger -->
+    <section class="panel" :aria-labelledby="id('overload')">
+      <div class="panel-head">
+        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('overload')">过载自动回避</h3><p>所有 OpenAI 账户实时出现 server_is_overloaded 后，立即回避后续调度，无需等待检测结果。独立于检测错误码、订阅与分组筛选和检测触发冷却。</p></div></div>
+        <div class="panel-actions"><ZSwitch v-model="cfg.overloadEnabled" label="开启过载自动回避" /></div>
+      </div>
+      <p class="help">默认开启。关闭并保存会解除全部回避并清空等级，重新开启从一级开始。已发出的请求继续执行。</p>
+      <div class="grid">
+        <div class="field">
+          <label class="field-label" :for="id('overloadMinutes')">各级回避时长（分钟）</label>
+          <input :id="id('overloadMinutes')" v-model="overloadMinutesText" class="control" placeholder="1, 5, 15, 30" :aria-describedby="id('overloadMinutes-help')" :aria-invalid="!!invalidOverload">
+          <span :id="id('overloadMinutes-help')" class="help">按一级至四级填写四个时长，以逗号或空格分隔；每级 1–1440 分钟，时长不得递减。达到四级后沿用第四级。</span>
+        </div>
+        <div class="field">
+          <label class="field-label" :for="id('overloadResetMinutes')">稳定清零时间（分钟）</label>
+          <input :id="id('overloadResetMinutes')" v-model.number="cfg.overloadResetMinutes" class="control" type="number" min="1" max="1440" step="1" :aria-describedby="id('overloadReset-help')">
+          <span :id="id('overloadReset-help')" class="help">默认 30 分钟。回避到期自动恢复选号；恢复后有成功请求，且从回避结束起连续稳定达到此时长，才清零等级。仅到期不会清零。</span>
+        </div>
+      </div>
+      <p v-if="invalidOverload" class="notice tone-danger block" role="alert">{{ invalidOverload }}</p>
+      <OverloadStatus :accounts="accounts" :saved-enabled="config.overloadEnabled ?? true" />
+    </section>
+
+    <!-- 4. Request error trigger -->
     <section class="panel" :aria-labelledby="id('trigger')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求日志触发</h3><p>CPR 请求错误日志命中错误码时，只为符合筛选条件的账户排队检测。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><BellRing :size="17" /></span><div><h3 :id="id('trigger')">请求错误触发</h3><p>实时接收 CPR 请求错误事件，命中错误码后尽快为符合筛选条件的账户排队检测；后台维护繁忙时会暂存事件，检测仍由队列调度执行。约每 30 秒读取日志补漏。同一账户在冷却时间内只触发一次，插件自身的检测请求会跳过。</p></div></div>
         <div v-if="triggerState" class="panel-actions"><span class="pill dot" :class="triggerState.tone">{{ triggerState.text }}</span></div>
       </div>
       <div class="grid">
@@ -359,13 +398,15 @@ function save() {
         <div v-if="errorTrigger" class="field">
           <span class="field-label">运行状态</span>
           <dl class="stats">
-            <div><dt>最近读取</dt><dd class="tabular">{{ date(errorTrigger.checkedAt) }}</dd></div>
+            <div><dt>触发方式</dt><dd>{{ errorTrigger.mode === 'realtime_with_log_fallback' ? '实时事件 + 日志补漏' : '—' }}</dd></div>
+            <div><dt>最近实时事件</dt><dd class="tabular">{{ date(errorTrigger.receivedAt) }}</dd></div>
+            <div><dt>最近补漏读取</dt><dd class="tabular">{{ date(errorTrigger.checkedAt) }}</dd></div>
             <div><dt>最近命中</dt><dd v-if="errorTrigger.matchedAt" :title="`${errorTrigger.matchedAccount || '未知账户'} · ${errorTrigger.matchedCode} · ${date(errorTrigger.matchedAt)}`">{{ errorTrigger.matchedAccount || '未知账户' }} · <b>{{ errorTrigger.matchedCode }}</b> · <span class="tabular">{{ date(errorTrigger.matchedAt) }}</span></dd><dd v-else class="muted">暂无</dd></div>
             <div><dt>累计触发</dt><dd class="tabular">{{ errorTrigger.matchedTotal }} 次</dd></div>
           </dl>
         </div>
-        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.triggerPlans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="日志触发订阅筛选" /></div>
-        <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="日志触发分组筛选" /></div>
+        <div class="field"><span class="field-label">订阅类型</span><ZSelect v-model="cfg.triggerPlans" multiple clearable collapse-tags :options="planOptions" placeholder="全部订阅" aria-label="错误触发订阅筛选" /></div>
+        <div class="field"><span class="field-label">分组</span><ZSelect v-model="cfg.triggerGroups" multiple clearable collapse-tags :options="groupOptions" placeholder="全部分组" aria-label="错误触发分组筛选" /></div>
         <p class="help">每项可多选，留空表示不限。两项都设置时，账户须同时符合订阅类型和分组条件。</p>
       </div>
       <div v-if="errorTrigger?.error" class="notice tone-danger block"><CircleAlert :size="15" /><span>最近错误：{{ errorTrigger.error }}</span></div>

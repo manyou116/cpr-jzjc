@@ -3,13 +3,25 @@
   "publisher": "personal",
   "name": "modeltrace-health",
   "displayName": "账号降智检测",
-  "version": "2.1.18",
+  "version": "2.1.19",
   "description": "lm-detector 账户检测、自动复测、定时检查与指纹库在线更新",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.66.0-rc.0, <=3.66.0" },
   "main": "bin/modeltrace-health",
   "runtime": "trustedProcess",
-  "contributes": { "management": { "version": 2 }, "maintenance": {} },
+  "contributes": {
+    "management": { "version": 2 },
+    "maintenance": {},
+    "middleware": {
+      "version": 6,
+      "stages": ["attempt"],
+      "inputFormats": ["openai"],
+      "outputFormats": ["openai"],
+      "omitBodyAt": ["attempt"]
+    },
+    "observer": { "version": 2 },
+    "scheduler": { "version": 4 }
+  },
   "configurationSchema": { "type": "object", "properties": {}, "additionalProperties": false },
   "resources": {
     "web/index.html": "text/html",

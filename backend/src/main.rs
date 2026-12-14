@@ -6,7 +6,9 @@ mod host;
 mod lmfpd;
 mod management;
 mod manager;
+mod overload;
 mod progress;
+mod realtime;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -49,6 +51,8 @@ fn registration() -> ManagementRegistration {
         ("GET", "api/accounts"),
         ("GET", "api/models"),
         ("GET", "api/jobs"),
+        ("GET", "api/overload"),
+        ("POST", "api/overload"),
         ("GET", "api/progress"),
         ("GET", "api/report"),
         ("POST", "api/config"),
@@ -256,17 +260,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 默认模型请求需要完整的 120 秒，另留准备、并行结果保存和评分时间。
     session.set_call_budgets(CallBudgets::from([(Stage::Maintenance, 180_000)]))?;
     let progress = Arc::new(progress::Progress::new());
-    let manager = manager::Manager::new(progress.clone());
+    let inbox = Arc::new(realtime::Inbox::default());
+    let mut manager = manager::Manager::new(progress.clone());
+    manager.realtime_inbox = Some(inbox.clone());
     let reload_signal = manager.reload_flag();
     let manager = Arc::new(Mutex::new(manager));
     let pages = Arc::new(account_pages::AccountPages::default());
     let background = manager.clone();
     let shutdown = manager.clone();
     let management_reload = reload_signal.clone();
-    let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
+    let avoidance = inbox.clone();
+    let plugin = realtime::register(
+        PluginBuilder::from_json(include_bytes!("../../plugin.json"))?,
+        manager.clone(),
+        inbox,
+    )?
         .management(registration(), move |call| {
             let manager = manager.clone();
             let pages = pages.clone();
+            let avoidance = avoidance.clone();
             let progress = progress.clone();
             let reload_signal = management_reload.clone();
             async move {
@@ -280,6 +292,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 // Display-only host queries do not touch the detection engine.
                 let h = &call.host;
+                if call.request.path == "api/overload" {
+                    let action = if method == "POST" {Some(serde_json::from_slice::<Value>(&call.payload).unwrap_or_default())} else {None};
+                    return management::reply(avoidance.overload.manage(h,action.as_ref()).await,&method,&request_query);
+                }
                 if method == "GET" {
                     match call.request.path.as_str() {
                         "api/accounts" => {
