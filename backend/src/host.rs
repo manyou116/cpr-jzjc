@@ -131,7 +131,7 @@ pub async fn admin(
                 name: "content-type".into(),
                 value: b"application/json".to_vec(),
             }],
-            timeout_ms: Some(5000),
+            timeout_ms: Some(50000),
             body,
         })
         .await?;
