@@ -80,7 +80,7 @@ class Host:
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
         if protocol_version >= 7:
             contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['request','attempt'],
-                'inputFormats':['openai'],'outputFormats':['openai'],'omitBodyAt':['attempt']}
+                'inputFormats':['openai','chat_completions'],'outputFormats':['openai','chat_completions'],'omitBodyAt':['attempt']}
             contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
             contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})

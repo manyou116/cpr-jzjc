@@ -385,15 +385,16 @@ function save() {
       <div class="panel-head">
         <div class="panel-title"><span class="panel-icon"><Fingerprint :size="17" /></span><div>
           <h3 :id="id('replay')">过载后重放保护</h3>
-          <p>请求最终返回 server_is_overloaded 后，在 15 分钟内识别同一客户端 Key、会话和模型的相同输入。仅开启识别时照常转发。</p>
+          <p>请求最终返回 server_is_overloaded 后，在 15 分钟内识别同一客户端 Key、会话、协议和模型的相同输入。无会话标识时只统计最终过载，不合并不同用户的请求。</p>
         </div></div>
         <div class="panel-actions"><ZSwitch v-model="cfg.replayEnabled" label="识别过载后的重放" /></div>
       </div>
       <div v-if="cfg.replayEnabled">
         <ZSwitch v-model="cfg.replayGuard" label="拦截提前重试的相同 HTTP 请求" />
-        <p class="help">仅当完整正文一致且上游指定的等待时间尚未结束时，返回 HTTP 429 和剩余等待秒数。WebSocket 只记录。没有会话标识或正文超过 8 MiB 时跳过。</p>
+        <p class="help">仅对符合原有保护条件的 HTTP 请求生效。完整正文一致且上游等待时间未结束时，返回 HTTP 429 和剩余等待秒数。</p>
         <ZSwitch v-model="cfg.replayRewrite" label="重放时在最后一段用户提示词追加空格" />
         <p class="help">完整正文相同且未被提前重试保护拦截时启用。第一次重放追加 1 个 ASCII 空格，若仍然过载，下一轮追加 2 个，以此递增，最多 64 个。只处理 Responses 的 input 字符串或最后一条 user 消息的 input_text，不修改工具调用、系统提示词和无法识别的正文。</p>
+        <p class="help">Chat Completions、WebSocket、通过元数据或上下文字段识别的会话、超过 8 MiB 的正文及通过尝试或日志补记的过载仅用于监测。超过 32 MiB 时跳过指纹计算。</p>
         <p class="help">请确认插件已绑定请求中间件、请求尝试和事件观察。统计不保存提示词。修改开关后请保存参数。</p>
       </div>
       <ReplayStatus v-if="config.replayEnabled" :accounts="accounts" />
