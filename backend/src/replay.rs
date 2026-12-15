@@ -91,6 +91,7 @@ struct Failure {
     until: u64,
     body: Hash,
     request: String,
+    rewrite_count: usize,
 }
 struct Pending {
     at: u64,
@@ -98,6 +99,7 @@ struct Pending {
     body: Hash,
     prior: Option<Failure>,
     first: Option<String>,
+    rewrite_count: usize,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +110,7 @@ struct Row {
     receiver: Option<String>,
     outcome: &'static str,
     exact: bool,
+    rewrite_count: usize,
 }
 #[derive(Default)]
 struct State {
@@ -120,6 +123,7 @@ struct State {
     failed: u64,
     matched: u64,
     blocked: u64,
+    rewritten: u64,
 }
 impl State {
     fn prune(&mut self, now: u64) {
@@ -138,6 +142,7 @@ impl State {
         body: Hash,
         receiver: Option<String>,
         outcome: &'static str,
+        rewrite_count: usize,
     ) {
         self.events.push_front(Row {
             at,
@@ -146,6 +151,7 @@ impl State {
             receiver,
             outcome,
             exact: prior.body == body,
+            rewrite_count,
         });
         self.events.truncate(HISTORY);
     }
@@ -161,10 +167,15 @@ impl Tracker {
     pub fn status(&self) -> Value {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         json!({"tracked":s.tracked,"skipped":s.skipped,"overloaded":s.failed,
-        "matched":s.matched,"blocked":s.blocked,"events":s.events})
+        "matched":s.matched,"blocked":s.blocked,"rewritten":s.rewritten,"events":s.events})
     }
 
-    pub fn start(&self, r: &MiddlewareRequest, guard: bool) -> Option<MiddlewareResponse> {
+    pub fn start(
+        &self,
+        r: &mut MiddlewareRequest,
+        guard: bool,
+        rewrite: bool,
+    ) -> Option<MiddlewareResponse> {
         let identity = identify(r).map(|key| (key, Hash::from(Sha256::digest(&r.body))));
         let now = host::now();
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -173,16 +184,17 @@ impl Tracker {
             s.skipped += 1;
             return None;
         };
-        let id = &r.head.request_id;
-        if s.pending.contains_key(id) {
+        let id = r.head.request_id.clone();
+        if s.pending.contains_key(&id) {
             return None;
         }
         s.tracked += 1;
         let prior = s
             .recent
             .get(&key)
-            .filter(|f| f.request != *id && f.at <= now && now - f.at < WINDOW)
+            .filter(|f| f.request != id && f.at <= now && now - f.at < WINDOW)
             .cloned();
+        let mut rewrite_count = 0;
         if let Some(prev) = &prior {
             s.matched += 1;
             // Never synthesize a cooldown or block a merely similar input.
@@ -196,18 +208,27 @@ impl Tracker {
             {
                 let seconds = (prev.until - now).div_ceil(1000);
                 s.blocked += 1;
-                s.log(now, prev.clone(), body, None, "blocked");
+                s.log(now, prev.clone(), body, None, "blocked", 0);
                 return Some(wait_response(seconds));
+            }
+            if rewrite
+                && prev.body == body
+                && let Some(replacement) = append_replay_space(&r.body, prev.rewrite_count + 1)
+            {
+                rewrite_count = prev.rewrite_count + 1;
+                r.replace_body(replacement);
+                s.rewritten += 1;
             }
         }
         s.pending.insert(
-            id.clone(),
+            id,
             Pending {
                 at: now,
                 key,
                 body,
                 prior,
                 first: None,
+                rewrite_count,
             },
         );
         None
@@ -252,7 +273,7 @@ impl Tracker {
             } else {
                 "other"
             };
-            s.log(p.at, prev, p.body, p.first, outcome);
+            s.log(p.at, prev, p.body, p.first, outcome, p.rewrite_count);
         }
         // A delayed completion must not clear or overwrite a later failure.
         if s.recent.get(&p.key).is_some_and(|f| f.at > at) {
@@ -284,9 +305,49 @@ impl Tracker {
                     account: account.clone(),
                     body: p.body,
                     request: e.request_id.clone(),
+                    rewrite_count: p.rewrite_count,
                 },
             );
         }
+    }
+}
+
+/// Append one additional ASCII space for every replay generation. The client
+/// commonly resends the original body, so generation N receives N spaces and
+/// cannot repeat generation N-1 on the upstream wire.
+fn append_replay_space(body: &[u8], count: usize) -> Option<Vec<u8>> {
+    let mut root: Value = serde_json::from_slice(body).ok()?;
+    let input = root.get_mut("input")?;
+    let text = match input {
+        Value::String(text) => text,
+        Value::Array(items) => items.iter_mut().rev().find_map(last_user_text)?,
+        _ => return None,
+    };
+    if text.is_empty() || count == 0 || count > 64 {
+        return None;
+    }
+    text.extend(std::iter::repeat_n(' ', count));
+    serde_json::to_vec(&root).ok()
+}
+
+fn last_user_text(item: &mut Value) -> Option<&mut String> {
+    let object = item.as_object_mut()?;
+    if object.get("role")?.as_str()? != "user" {
+        return None;
+    }
+    match object.get_mut("content")? {
+        Value::String(text) => Some(text),
+        Value::Array(parts) => parts.iter_mut().rev().find_map(|part| {
+            let part = part.as_object_mut()?;
+            if part.get("type")?.as_str()? != "input_text" {
+                return None;
+            }
+            match part.get_mut("text")? {
+                Value::String(text) => Some(text),
+                _ => None,
+            }
+        }),
+        _ => None,
     }
 }
 

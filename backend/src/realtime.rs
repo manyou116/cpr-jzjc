@@ -251,7 +251,7 @@ pub fn register(
                 ))
             }
         })?
-        .middleware(move |call: RequestCall| {
+        .middleware(move |mut call: RequestCall| {
             let manager = attempt_manager.clone();
             let inbox = attempt_inbox.clone();
             async move {
@@ -265,9 +265,11 @@ pub fn register(
                     return call.next.run(call.request).await;
                 }
                 inbox.overload.init(&call.host).await;
-                let (enabled, guard) = inbox.overload.replay_options();
+                let (enabled, guard, rewrite) = inbox.overload.replay_options();
                 if call.request.head.mount == MiddlewareMount::Request {
-                    if enabled && let Some(wait) = inbox.replay.start(&call.request, guard) {
+                    if enabled
+                        && let Some(wait) = inbox.replay.start(&mut call.request, guard, rewrite)
+                    {
                         return Ok(wait);
                     }
                     return call.next.run(call.request).await;

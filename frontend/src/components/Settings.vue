@@ -24,6 +24,7 @@ const id = (name: string) => `${uid}-${name}`
 function normalizeFilters(config: Config) {
   config.replayEnabled ??= false
   config.replayGuard ??= false
+  config.replayRewrite ??= false
   config.overloadEnabled ??= true
   config.overloadMinutes ??= [1, 5, 15, 30]
   config.overloadResetMinutes ??= 30
@@ -391,6 +392,8 @@ function save() {
       <div v-if="cfg.replayEnabled">
         <ZSwitch v-model="cfg.replayGuard" label="拦截提前重试的相同 HTTP 请求" />
         <p class="help">仅当完整正文一致且上游指定的等待时间尚未结束时，返回 HTTP 429 和剩余等待秒数。WebSocket 只记录。没有会话标识或正文超过 8 MiB 时跳过。</p>
+        <ZSwitch v-model="cfg.replayRewrite" label="重放时在最后一段用户提示词追加空格" />
+        <p class="help">完整正文相同且未被提前重试保护拦截时启用。第一次重放追加 1 个 ASCII 空格，若仍然过载，下一轮追加 2 个，以此递增，最多 64 个。只处理 Responses 的 input 字符串或最后一条 user 消息的 input_text，不修改工具调用、系统提示词和无法识别的正文。</p>
         <p class="help">请确认插件已绑定请求中间件、请求尝试和事件观察。统计不保存提示词。修改开关后请保存参数。</p>
       </div>
       <ReplayStatus v-if="config.replayEnabled" :accounts="accounts" />
