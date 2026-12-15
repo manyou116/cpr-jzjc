@@ -79,7 +79,7 @@ class Host:
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
         if protocol_version >= 7:
-            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['attempt'],
+            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['request','attempt'],
                 'inputFormats':['openai'],'outputFormats':['openai'],'omitBodyAt':['attempt']}
             contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
             contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}

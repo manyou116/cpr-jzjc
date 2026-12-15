@@ -137,6 +137,9 @@ impl Manager {
             Some(host::state_put(host, "control", "main", &self.control, self.version).await?);
         if let Some(inbox) = &self.realtime_inbox {
             inbox.overload.configure(&self.control.config);
+            if !self.control.config.replay_enabled {
+                inbox.replay.clear();
+            }
         }
         self.publish(None);
         Ok(())

@@ -9,7 +9,7 @@ use crate::{
 use gateway_plugin_sdk::{
     PluginFault,
     call::{
-        middleware::MiddlewareBodyFraming,
+        middleware::{MiddlewareBodyFraming, MiddlewareMount},
         observation::{Event, RequestCompleted, RequestOutcome},
     },
     client::{AuthorError, Empty, HostClient, PluginBuilder, RequestCall, TypedReply, methods},
@@ -36,6 +36,7 @@ struct Stored {
 /// events whose state write failed only survive in memory (the log poll recovers).
 #[derive(Default)]
 pub struct Inbox {
+    pub replay: crate::replay::Tracker,
     pub overload: crate::overload::Overload,
     pending: Mutex<Stored>,
     // inspect_frames is synchronous. Never retain a HostClient here and never
@@ -264,6 +265,23 @@ pub fn register(
                     return call.next.run(call.request).await;
                 }
                 inbox.overload.init(&call.host).await;
+                let (enabled, guard) = inbox.overload.replay_options();
+                if call.request.head.mount == MiddlewareMount::Request {
+                    if enabled && let Some(wait) = inbox.replay.start(&call.request, guard) {
+                        return Ok(wait);
+                    }
+                    return call.next.run(call.request).await;
+                }
+                if enabled {
+                    inbox.replay.attempt(
+                        &call.request.head.request_id,
+                        call.context.account_id.as_deref().or(call
+                            .request
+                            .head
+                            .account_id
+                            .as_deref()),
+                    );
+                }
                 if !inbox.overload.listening() {
                     return call.next.run(call.request).await;
                 }
@@ -330,7 +348,10 @@ pub fn register(
             let inbox = inbox.clone();
             async move {
                 let record = match &call.request {
-                    Event::RequestCompleted(event) => completed_record(event),
+                    Event::RequestCompleted(event) => {
+                        inbox.replay.finish(event);
+                        completed_record(event)
+                    }
                     Event::WebSocketResponse(event)
                         if event.payload_included
                             && event.protocol == "openai"

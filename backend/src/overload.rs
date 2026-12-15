@@ -22,6 +22,7 @@ const KEY: &str = "overload-v1";
 struct Rules {
     enabled: bool,
     detection: bool,
+    replay: (bool, bool),
     minutes: [u32; 4],
     reset: u64,
 }
@@ -29,6 +30,7 @@ impl From<&Config> for Rules {
     fn from(c: &Config) -> Self {
         Self {
             enabled: c.overload_enabled,
+            replay: (c.replay_enabled, c.replay_guard),
             detection: !c.trigger_error_codes.is_empty(),
             minutes: c.overload_minutes,
             reset: u64::from(c.overload_reset_minutes) * 60000,
@@ -195,6 +197,9 @@ impl Overload {
         }
         self.init(h).await;
         self.lock().decide(req, host::now())
+    }
+    pub fn replay_options(&self) -> (bool, bool) {
+        self.lock().rules().replay
     }
     pub fn listening(&self) -> bool {
         let rules = self.lock().rules();

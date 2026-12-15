@@ -11,6 +11,7 @@ import {
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { api, date, statusLabels } from '../api'
+import ReplayStatus from './ReplayStatus.vue'
 import OverloadStatus from './OverloadStatus.vue'
 import type { Account, Banks, Config, ErrorTrigger, Group, TriggerCode } from '../types'
 
@@ -21,6 +22,8 @@ const uid = useId()
 const id = (name: string) => `${uid}-${name}`
 
 function normalizeFilters(config: Config) {
+  config.replayEnabled ??= false
+  config.replayGuard ??= false
   config.overloadEnabled ??= true
   config.overloadMinutes ??= [1, 5, 15, 30]
   config.overloadResetMinutes ??= 30
@@ -375,6 +378,22 @@ function save() {
       </div>
       <p v-if="invalidOverload" class="notice tone-danger block" role="alert">{{ invalidOverload }}</p>
       <OverloadStatus :accounts="accounts" :saved-enabled="config.overloadEnabled ?? true" />
+    </section>
+
+    <section class="panel" :aria-labelledby="id('replay')">
+      <div class="panel-head">
+        <div class="panel-title"><span class="panel-icon"><Fingerprint :size="17" /></span><div>
+          <h3 :id="id('replay')">过载后重放保护</h3>
+          <p>请求最终返回 server_is_overloaded 后，在 15 分钟内识别同一客户端 Key、会话和模型的相同输入。仅开启识别时照常转发。</p>
+        </div></div>
+        <div class="panel-actions"><ZSwitch v-model="cfg.replayEnabled" label="识别过载后的重放" /></div>
+      </div>
+      <div v-if="cfg.replayEnabled">
+        <ZSwitch v-model="cfg.replayGuard" label="拦截提前重试的相同 HTTP 请求" />
+        <p class="help">仅当完整正文一致且上游指定的等待时间尚未结束时，返回 HTTP 429 和剩余等待秒数。WebSocket 只记录。没有会话标识或正文超过 8 MiB 时跳过。</p>
+        <p class="help">请确认插件已绑定请求中间件、请求尝试和事件观察。统计不保存提示词。修改开关后请保存参数。</p>
+      </div>
+      <ReplayStatus v-if="config.replayEnabled" :accounts="accounts" />
     </section>
 
     <!-- 4. Request error trigger -->

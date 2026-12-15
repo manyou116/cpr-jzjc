@@ -125,6 +125,8 @@ pub struct Config {
     #[serde(default = "default_trigger_cooldown")]
     pub trigger_cooldown_minutes: u32,
     pub overload_enabled: bool,
+    pub replay_enabled: bool,
+    pub replay_guard: bool,
     pub overload_minutes: [u32; 4],
     pub overload_reset_minutes: u32,
     pub aliases: BTreeMap<String, String>,
@@ -183,6 +185,8 @@ impl Default for Config {
             trigger_groups: vec![],
             trigger_cooldown_minutes: default_trigger_cooldown(),
             overload_enabled: true,
+            replay_enabled: false,
+            replay_guard: false,
             overload_minutes: [1, 5, 15, 30],
             overload_reset_minutes: 30,
             aliases: BTreeMap::new(),
