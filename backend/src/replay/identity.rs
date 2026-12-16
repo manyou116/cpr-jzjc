@@ -19,7 +19,7 @@ pub(crate) struct Sample {
     pub body: Hash,
     pub protocol: &'static str,
     pub source: &'static str,
-    pub observe_only: bool,
+    pub monitor_reason: Option<&'static str>,
 }
 pub(crate) type Classification = Result<Sample, &'static str>;
 
@@ -181,10 +181,15 @@ fn identify(r: &MiddlewareRequest) -> Classification {
         body: Sha256::digest(&r.body).into(),
         protocol,
         source,
-        observe_only: protocol != "openai"
-            || !matches!(source, "body" | "header")
-            || r.body.len() > 8 * MIB
-            || h.transport == MiddlewareTransport::WebSocket,
+        monitor_reason: if protocol != "openai" {
+            Some("chat")
+        } else if h.transport == MiddlewareTransport::WebSocket {
+            Some("websocket")
+        } else if r.body.len() > 8 * MIB {
+            Some("large")
+        } else {
+            None
+        },
     })
 }
 

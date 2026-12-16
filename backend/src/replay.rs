@@ -18,6 +18,7 @@ use identity::Classification;
 pub(crate) use identity::classify;
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::Mutex,
@@ -46,7 +47,8 @@ struct Terminal {
 
 #[derive(Clone)]
 struct Failure {
-    observe_only: bool,
+    explicit_session: bool,
+    monitor_reason: Option<&'static str>,
     at: u64,
     account: String,
     until: u64,
@@ -55,7 +57,8 @@ struct Failure {
     rewrite_count: usize,
 }
 struct Pending {
-    observe_only: bool,
+    explicit_session: bool,
+    monitor_reason: Option<&'static str>,
     protocol: &'static str,
     at: u64,
     key: Hash,
@@ -63,6 +66,7 @@ struct Pending {
     prior: Option<Failure>,
     first: Option<String>,
     rewrite_count: usize,
+    decision: &'static str,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,9 +81,21 @@ struct Row {
     outcome: &'static str,
     exact: bool,
     rewrite_count: usize,
+    decision: &'static str,
+}
+// CPR retries reuse the request ID and the request-stage body. Never store prompt bytes.
+struct AttemptChain {
+    at: u64,
+    index: u32,
+    body: Hash,
+    base: usize,
+    added: usize,
 }
 #[derive(Default)]
 struct State {
+    attempts: HashMap<String, AttemptChain>,
+    attempt_matches: u64,
+    attempt_rewrites: u64,
     // Only provider errors on the last attempt can refine a generic terminal.
     errors: HashMap<String, (u32, u64)>,
     unresolved: HashMap<String, Terminal>,
@@ -113,6 +129,8 @@ impl State {
             .retain(|_, t| now.saturating_sub(t.at) < WINDOW);
         self.counted
             .retain(|_, at| now.saturating_sub(*at) < WINDOW);
+        self.attempts
+            .retain(|_, a| now.saturating_sub(a.at) < WINDOW);
         self.pending
             .retain(|_, p| now.saturating_sub(p.at) < WINDOW);
         self.recent.retain(|_, f| now.saturating_sub(f.at) < WINDOW);
@@ -128,10 +146,11 @@ impl State {
             outcome,
             exact: prior.body == p.body,
             rewrite_count: p.rewrite_count,
+            decision: p.decision,
         });
         self.events.truncate(HISTORY);
     }
-    fn terminal_overload(&mut self, id: String, t: Terminal, observe_only: bool) {
+    fn terminal_overload(&mut self, id: String, t: Terminal, reason: Option<&'static str>) {
         if self.counted.contains_key(&id) {
             return;
         }
@@ -179,7 +198,8 @@ impl State {
             body: p.body,
             request: id,
             rewrite_count: p.rewrite_count,
-            observe_only: observe_only || p.observe_only,
+            explicit_session: p.explicit_session,
+            monitor_reason: reason.or(p.monitor_reason),
         };
         // Backfill telemetry only. Never change a request already in flight.
         for candidate in self
@@ -212,6 +232,7 @@ impl Tracker {
         json!({"tracked":s.tracked,"skipped":s.skipped,"overloaded":s.failed,
             "unlinked":s.unlinked,"recovered":s.recovered,"discarded":s.discarded,
             "skipReasons":s.reasons,"sessionSources":s.sources,"protocols":s.protocols,
+            "attemptMatches":s.attempt_matches,"attemptRewrites":s.attempt_rewrites,
             "matched":s.matched,"blocked":s.blocked,"rewritten":s.rewritten,"events":s.events})
     }
 
@@ -248,18 +269,27 @@ impl Tracker {
             .cloned();
         let mut p = Pending {
             protocol: sample.protocol,
-            observe_only: sample.observe_only,
+            explicit_session: matches!(sample.source, "body" | "header"),
+            monitor_reason: sample.monitor_reason,
             at: now,
             key: sample.key,
             body: sample.body,
             prior,
             first: None,
             rewrite_count: 0,
+            decision: "lateMatch",
         };
         if let Some(prev) = &p.prior {
             s.matched += 1;
-            if !p.observe_only && !prev.observe_only && prev.body == p.body {
+            if let Some(reason) = p.monitor_reason.or(prev.monitor_reason) {
+                p.decision = reason;
+            } else if prev.body != p.body {
+                p.decision = "bodyChanged";
+            } else {
+                // Keep the existing 429 scope independent from text rewriting.
                 if guard
+                    && p.explicit_session
+                    && prev.explicit_session
                     && now < prev.until
                     && matches!(
                         r.head.transport,
@@ -267,16 +297,21 @@ impl Tracker {
                     )
                 {
                     let seconds = (prev.until - now).div_ceil(1000);
+                    p.decision = "blocked";
                     s.blocked += 1;
                     s.log(&id, &p, prev, "blocked");
                     return Some(wait_response(seconds));
                 }
-                if rewrite
-                    && let Some(replacement) = append_replay_space(&r.body, prev.rewrite_count + 1)
-                {
-                    p.rewrite_count = prev.rewrite_count + 1;
+                let count = (prev.rewrite_count + 1).min(64);
+                if !rewrite {
+                    p.decision = "disabled";
+                } else if let Some(replacement) = append_replay_space(&r.body, count) {
+                    p.rewrite_count = count;
+                    p.decision = "rewritten";
                     r.replace_body(replacement);
                     s.rewritten += 1;
+                } else {
+                    p.decision = "notEditable";
                 }
             }
         }
@@ -298,6 +333,75 @@ impl Tracker {
         }
     }
 
+    pub fn rewrite_attempt(&self, r: &mut MiddlewareRequest) {
+        let h = &r.head;
+        let Some(index) = h.attempt_index.filter(|n| *n > 0) else {
+            return;
+        };
+        if h.request_id.is_empty()
+            || h.request_id.len() > 256
+            || h.body_omitted
+            || h.protocol != "openai"
+            || h.operation != "generate"
+            || !matches!(
+                h.transport,
+                MiddlewareTransport::HttpJson | MiddlewareTransport::HttpSse
+            )
+            || r.body.is_empty()
+            || r.body.len() > 8 * 1024 * 1024
+        {
+            return;
+        }
+        let id = &h.request_id;
+        let body = Hash::from(Sha256::digest(&r.body));
+        let now = host::now();
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.prune(now);
+        if index == 1 {
+            if s.attempts.len() < LIMIT {
+                let base = s.pending.get(id).map_or(0, |p| p.rewrite_count);
+                s.attempts.insert(
+                    id.clone(),
+                    AttemptChain {
+                        at: now,
+                        index,
+                        body,
+                        base,
+                        added: 0,
+                    },
+                );
+            }
+            return;
+        }
+        let overloaded = s.errors.get(id).is_some_and(|&(n, _)| n == index - 1);
+        let Some(chain) = s.attempts.get_mut(id) else {
+            return;
+        };
+        if index <= chain.index || now.saturating_sub(chain.at) >= WINDOW {
+            return;
+        }
+        let adjacent = chain.index == index - 1;
+        chain.index = index;
+        if !adjacent || !overloaded || chain.body != body || chain.base >= 64 {
+            return;
+        }
+        let count = (chain.added + 1).min(64 - chain.base);
+        s.attempt_matches += 1;
+        drop(s);
+        let Some(replacement) = append_replay_space(&r.body, count) else {
+            return;
+        };
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(chain) = s.attempts.get_mut(id)
+            && chain.index == index
+            && chain.body == body
+        {
+            chain.added = count;
+            r.replace_body(replacement);
+            s.attempt_rewrites += 1;
+        }
+    }
+
     pub fn note_error(&self, log: &RequestLog, attempt: u32) {
         if attempt == 0 || !overload_code(log) {
             return;
@@ -312,7 +416,7 @@ impl Tracker {
         if s.unresolved.get(id).is_some_and(|t| t.attempts == attempt)
             && let Some(t) = s.unresolved.remove(id)
         {
-            s.terminal_overload(id.clone(), t, true);
+            s.terminal_overload(id.clone(), t, Some("attempt"));
             return;
         }
         if s.errors.len() < LIMIT || s.errors.contains_key(id) {
@@ -326,6 +430,7 @@ impl Tracker {
         let now = host::now();
         s.prune(now);
         let id = &e.request_id;
+        s.attempts.remove(id);
         let pending = s.pending.remove(id);
         let last = s
             .errors
@@ -389,6 +494,7 @@ impl Tracker {
                     origin: String::new(),
                     receiver: p.first.clone(),
                     rewrite_count: 0,
+                    decision: "lateMatch",
                     exact: old.pending.as_ref().is_some_and(|u| u.body == p.body),
                     outcome: if success {
                         "success"
@@ -416,7 +522,7 @@ impl Tracker {
             wait: failure.and_then(|f| f.retry_after_ms).unwrap_or_default(),
         };
         if overloaded {
-            s.terminal_overload(id.clone(), t, !direct);
+            s.terminal_overload(id.clone(), t, (!direct).then_some("attempt"));
         } else if e.terminal.attempt_count > 0 && s.unresolved.len() < LIMIT {
             s.unresolved.insert(id.clone(), t);
         }
@@ -441,48 +547,71 @@ impl Tracker {
             }
             t.account = t.account.or_else(|| log.account_id.clone());
             s.recovered += 1;
-            s.terminal_overload(id.clone(), t, true);
+            s.terminal_overload(id.clone(), t, Some("log"));
         }
     }
 }
 
-/// Append one additional ASCII space for every replay generation. The client
-/// commonly resends the original body, so generation N receives N spaces and
-/// cannot repeat generation N-1 on the upstream wire.
+/// Locate a borrowed JSON string. Preserve every wire byte except the insertion,
+/// including escapes, numeric precision, opaque tool arguments and key order.
 fn append_replay_space(body: &[u8], count: usize) -> Option<Vec<u8>> {
-    let mut root: Value = serde_json::from_slice(body).ok()?;
-    let input = root.get_mut("input")?;
-    let text = match input {
-        Value::String(text) => text,
-        Value::Array(items) => items.iter_mut().rev().find_map(last_user_text)?,
-        _ => return None,
-    };
-    if text.is_empty() || count == 0 || count > 64 {
+    use serde::Deserialize;
+    use serde_json::value::RawValue;
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        input: &'a RawValue,
+    }
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        role: Option<String>,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        #[serde(borrow)]
+        content: Option<&'a RawValue>,
+        #[serde(borrow)]
+        text: Option<&'a RawValue>,
+    }
+    if !(1..=64).contains(&count) {
         return None;
     }
-    text.extend(std::iter::repeat_n(' ', count));
-    serde_json::to_vec(&root).ok()
-}
-
-fn last_user_text(item: &mut Value) -> Option<&mut String> {
-    let object = item.as_object_mut()?;
-    if object.get("role")?.as_str()? != "user" {
+    let input = serde_json::from_slice::<Request<'_>>(body)
+        .ok()?
+        .input
+        .get();
+    let mut text = input;
+    if input.starts_with('[') {
+        let items: Vec<Item<'_>> = serde_json::from_str(input).ok()?;
+        let user = items
+            .into_iter()
+            .rev()
+            .find(|v| v.role.as_deref() == Some("user"))?;
+        if !matches!(user.kind.as_deref(), None | Some("message")) {
+            return None;
+        }
+        text = user.content?.get();
+        if text.starts_with('[') {
+            let parts: Vec<Item<'_>> = serde_json::from_str(text).ok()?;
+            text = parts
+                .into_iter()
+                .rev()
+                .find(|v| v.kind.as_deref() == Some("input_text"))?
+                .text?
+                .get();
+        }
+    }
+    if !text.starts_with('"') || text.len() <= 2 {
         return None;
     }
-    match object.get_mut("content")? {
-        Value::String(text) => Some(text),
-        Value::Array(parts) => parts.iter_mut().rev().find_map(|part| {
-            let part = part.as_object_mut()?;
-            if part.get("type")?.as_str()? != "input_text" {
-                return None;
-            }
-            match part.get_mut("text")? {
-                Value::String(text) => Some(text),
-                _ => None,
-            }
-        }),
-        _ => None,
+    let end = (text.as_ptr() as usize).checked_sub(body.as_ptr() as usize)? + text.len() - 1;
+    if body.get(end) != Some(&b'"') {
+        return None;
     }
+    let mut result = Vec::with_capacity(body.len() + count);
+    result.extend_from_slice(&body[..end]);
+    result.extend(std::iter::repeat_n(b' ', count));
+    result.extend_from_slice(&body[end..]);
+    Some(result)
 }
 
 fn wait_response(seconds: u64) -> MiddlewareResponse {

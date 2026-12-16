@@ -23,6 +23,7 @@ struct Rules {
     enabled: bool,
     detection: bool,
     replay: (bool, bool, bool),
+    attempt_rewrite: bool,
     minutes: [u32; 4],
     reset: u64,
 }
@@ -30,6 +31,7 @@ impl From<&Config> for Rules {
     fn from(c: &Config) -> Self {
         Self {
             enabled: c.overload_enabled,
+            attempt_rewrite: c.replay_enabled && c.attempt_rewrite,
             replay: (c.replay_enabled, c.replay_guard, c.replay_rewrite),
             detection: !c.trigger_error_codes.is_empty(),
             minutes: c.overload_minutes,
@@ -200,6 +202,9 @@ impl Overload {
     }
     pub fn replay_options(&self) -> (bool, bool, bool) {
         self.lock().rules().replay
+    }
+    pub fn attempt_rewrite(&self) -> bool {
+        self.lock().rules().attempt_rewrite
     }
     pub fn listening(&self) -> bool {
         let rules = self.lock().rules();

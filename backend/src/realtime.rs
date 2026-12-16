@@ -293,6 +293,9 @@ pub fn register(
                             .as_deref()),
                     );
                 }
+                if enabled && inbox.overload.attempt_rewrite() {
+                    inbox.replay.rewrite_attempt(&mut call.request);
+                }
                 let listening = inbox.overload.listening();
                 if !listening && !enabled {
                     return call.next.run(call.request).await;

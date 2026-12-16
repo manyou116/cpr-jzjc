@@ -12,6 +12,7 @@ interface Replay {
   receiver: string | null
   exact: boolean
   rewriteCount: number
+  decision: string
   outcome: 'success' | 'overloaded' | 'blocked' | 'other'
 }
 interface Snapshot {
@@ -27,6 +28,8 @@ interface Snapshot {
   matched: number
   blocked: number
   rewritten: number
+  attemptMatches: number
+  attemptRewrites: number
   events: Replay[]
 }
 const props = defineProps<{ accounts: Account[] }>()
@@ -42,6 +45,12 @@ const reasons: Record<string, string> = {
 const sources: Record<string, string> = {
   clientMetadata: '客户端元数据', turnBody: '正文轮次元数据', turnHeader: '轮次元数据请求头',
   body: '正文会话字段', header: '会话请求头', context: '上下文字段',
+}
+const decisions: Record<string, string> = {
+  rewritten: '已改写', disabled: '改写开关关闭', blocked: '提前重试已拦截',
+  lateMatch: '转发后才识别', bodyChanged: '完整正文不同', notEditable: '无可改写的用户文本',
+  chat: '仅监测：Chat Completions', websocket: '仅监测：WebSocket', large: '仅监测：超过 8 MiB',
+  attempt: '仅监测：尝试事件补记', log: '仅监测：日志补记',
 }
 const protocols: Record<string, string> = { openai: 'Responses', chat_completions: 'Chat Completions' }
 const breakdowns = computed(() => [
@@ -71,6 +80,7 @@ async function refresh() {
     <p v-if="error" class="notice tone-danger" role="alert">{{ error }}</p>
     <template v-if="status">
       <p class="help">已跟踪 {{ status.tracked }} · 跳过 {{ status.skipped }} · 最终过载 {{ status.overloaded }} · 重放 {{ status.matched }} · 改写 {{ status.rewritten }} · 拦截 {{ status.blocked }}</p>
+      <p class="help">CPR 内部尝试：符合条件 {{ status.attemptMatches }} · 改写 {{ status.attemptRewrites }}（不计入客户端重放）</p>
       <p class="help">最终过载按请求计数，含未关联 {{ status.unlinked }} 条、日志补记 {{ status.recovered }} 条。两个分类可以重叠。</p>
       <p v-if="status.discarded" class="notice tone-danger" role="status">过载索引已满，有 {{ status.discarded }} 条过载无法跟踪后续重放。</p>
       <div class="breakdowns">
@@ -85,10 +95,11 @@ async function refresh() {
       <p class="help">仅显示本实例最近 100 条已结束或已拦截的重放。关闭识别并保存或重启插件会清空统计。</p>
       <div v-if="status.events.length" class="records">
         <table aria-label="过载后重放记录">
-          <thead><tr><th>重放时间</th><th>协议</th><th>间隔</th><th>匹配范围</th><th>追加空格</th><th>原账号</th><th>接手首账号</th><th>请求结果</th></tr></thead>
+          <thead><tr><th>重放时间</th><th>协议</th><th>间隔</th><th>匹配范围</th><th>改写结果</th><th>追加空格</th><th>原账号</th><th>接手首账号</th><th>请求结果</th></tr></thead>
           <tbody><tr v-for="(row, i) in status.events" :key="i">
             <td>{{ date(row.at) }}</td><td>{{ protocols[row.protocol] || row.protocol }}</td><td>{{ (row.delayMs / 1000).toFixed(1) }} 秒</td>
             <td>{{ row.exact ? '完整正文' : '仅输入' }}</td>
+            <td>{{ decisions[row.decision] || row.decision || '未记录' }}</td>
             <td>{{ row.rewriteCount || '—' }}</td>
             <td>{{ names.get(row.origin) || row.origin }}</td>
             <td>{{ row.receiver ? names.get(row.receiver) || row.receiver : '—' }}</td>
