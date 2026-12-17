@@ -1362,6 +1362,53 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
         self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],0)
 
+    def test_replay_confirmed_final_attempt_sequence(self):
+        self.config(replayEnabled=True,replayRewrite=True,replayGuard=True,attemptRewrite=False,
+                    overloadEnabled=False,triggerErrorCodes=[])
+        original=self.host.callback
+        sent=[]
+        def callback(method,p,body):
+            if method=='host.middleware.next':
+                sent.append((p['body'],body))
+                raise SimulatedFault('mock-overload',code='upstream',http_status=503,
+                                     details={'provider':{'code':'server_is_overloaded'}})
+            return original(method,p,body)
+        self.host.callback=callback
+        body={'client_metadata':{'session_id':'meta'},'input':[{'role':'user','content':'hello'}]}
+        def send(rid,count,request=body):
+            params=dict(body_omitted=False,settings_sources={},settings=None,request_id=rid,
+                        client_key_id='key-test',account_group_ids=[],mount='request',operation='generate',
+                        protocol='openai',endpoint='/v1/responses',transport='http_sse',provider='openai',
+                        model='test',headers=[])
+            with self.assertRaisesRegex(AssertionError,'mock-overload'):
+                self.host.call('middleware.handle',params,raw(request),stage='request',context_overrides={'request_id':rid})
+            expected=copy.deepcopy(request)
+            expected['input'][0]['content']+=' '*count
+            self.assertEqual(sent[-1],('replace',raw(expected)) if count else ('preserve',b''))
+        def attempt(rid):
+            with self.assertRaisesRegex(AssertionError,'mock-overload'):
+                self.realtime_attempt(rid)
+        def finish(rid,success=False,total=1):
+            term=dict(outcome='succeeded' if success else 'failed',send_state='sent',attempt_count=total,
+                      client_status_code=200 if success else 503)
+            event=dict(event_id='end-'+rid,request_id=rid,config_revision=1,operation='generate',provider='openai',
+                       account_id='acct-test',completed_at_ms=int(time.time()*1000),terminal=term,usage={})
+            self.host.call('observer.observe',{'event':'request_completed','data':event},stage='observation',
+                           timeout_ms=2000,context_overrides=dict(request_id=rid,account_id='acct-test'))
+        send('a',0);attempt('a');finish('a')
+        send('b',1);finish('b');attempt('b')  # completion arrives before the attempt error
+        send('c',2);attempt('c');finish('c')
+        send('d',3);finish('d',success=True)
+        send('e',0);attempt('e');finish('e',total=2)  # earlier attempt must not qualify
+        send('f',0);attempt('f');finish('f')
+        send('g',1);attempt('g');finish('g')
+        send('h',0,dict(body,stream=True));finish('h',success=True)
+        status=self.host.request('api/replay')
+        self.assertEqual((status['matched'],status['rewritten'],status['blocked']),(5,4,0))
+        self.assertEqual([r['rewriteCount'] for r in status['events']],[0,1,3,2,1])
+        self.assertEqual([r['decision'] for r in status['events']],
+                         ['bodyChanged']+['rewrittenFromAttempt']*4)
+
     def test_replay_internal_attempts(self):
         self.assertFalse(self.host.request('api/bootstrap')['config']['attemptRewrite'])
         original=self.host.callback

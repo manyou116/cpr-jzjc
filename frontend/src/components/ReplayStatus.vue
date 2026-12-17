@@ -50,6 +50,7 @@ const decisions: Record<string, string> = {
   rewritten: '已改写', disabled: '改写开关关闭', blocked: '提前重试已拦截',
   lateMatch: '转发后才识别', bodyChanged: '完整正文不同', notEditable: '无可改写的用户文本',
   chat: '仅监测：Chat Completions', websocket: '仅监测：WebSocket', large: '仅监测：超过 8 MiB',
+  rewrittenFromAttempt: '已改写：最终尝试确认过载',
   attempt: '仅监测：尝试事件补记', log: '仅监测：日志补记',
 }
 const protocols: Record<string, string> = { openai: 'Responses', chat_completions: 'Chat Completions' }

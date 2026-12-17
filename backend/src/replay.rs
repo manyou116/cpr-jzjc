@@ -35,7 +35,15 @@ fn overload_code(log: &RequestLog) -> bool {
         .any(|c| matches!(c,TriggerCode::Upstream(code) if code=="server_is_overloaded"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverloadSource {
+    Direct,
+    FinalAttempt,
+    Log,
+}
+
 struct Terminal {
+    failed: bool,
     at: u64,
     account: Option<String>,
     pending: Option<Pending>,
@@ -47,6 +55,7 @@ struct Terminal {
 
 #[derive(Clone)]
 struct Failure {
+    source: OverloadSource,
     explicit_session: bool,
     monitor_reason: Option<&'static str>,
     at: u64,
@@ -150,7 +159,7 @@ impl State {
         });
         self.events.truncate(HISTORY);
     }
-    fn terminal_overload(&mut self, id: String, t: Terminal, reason: Option<&'static str>) {
+    fn terminal_overload(&mut self, id: String, t: Terminal, source: OverloadSource) {
         if self.counted.contains_key(&id) {
             return;
         }
@@ -191,7 +200,9 @@ impl State {
             self.discarded += 1;
             return;
         }
+        // A matched final attempt can authorize future rewrites, not a new 429.
         let previous = Failure {
+            source,
             at: t.at,
             account,
             until: t.at.saturating_add(t.wait.min(WINDOW)),
@@ -199,7 +210,11 @@ impl State {
             request: id,
             rewrite_count: p.rewrite_count,
             explicit_session: p.explicit_session,
-            monitor_reason: reason.or(p.monitor_reason),
+            monitor_reason: match source {
+                OverloadSource::Log => Some("log"),
+                OverloadSource::FinalAttempt if !t.failed => Some("attempt"),
+                _ => p.monitor_reason,
+            },
         };
         // Backfill telemetry only. Never change a request already in flight.
         for candidate in self
@@ -288,6 +303,7 @@ impl Tracker {
             } else {
                 // Keep the existing 429 scope independent from text rewriting.
                 if guard
+                    && prev.source == OverloadSource::Direct
                     && p.explicit_session
                     && prev.explicit_session
                     && now < prev.until
@@ -307,7 +323,11 @@ impl Tracker {
                     p.decision = "disabled";
                 } else if let Some(replacement) = append_replay_space(&r.body, count) {
                     p.rewrite_count = count;
-                    p.decision = "rewritten";
+                    p.decision = if prev.source == OverloadSource::FinalAttempt {
+                        "rewrittenFromAttempt"
+                    } else {
+                        "rewritten"
+                    };
                     r.replace_body(replacement);
                     s.rewritten += 1;
                 } else {
@@ -416,7 +436,7 @@ impl Tracker {
         if s.unresolved.get(id).is_some_and(|t| t.attempts == attempt)
             && let Some(t) = s.unresolved.remove(id)
         {
-            s.terminal_overload(id.clone(), t, Some("attempt"));
+            s.terminal_overload(id.clone(), t, OverloadSource::FinalAttempt);
             return;
         }
         if s.errors.len() < LIMIT || s.errors.contains_key(id) {
@@ -510,6 +530,7 @@ impl Tracker {
             return;
         }
         let t = Terminal {
+            failed: e.terminal.outcome == RequestOutcome::Failed,
             at,
             attempts: e.terminal.attempt_count,
             followup: None,
@@ -522,7 +543,12 @@ impl Tracker {
             wait: failure.and_then(|f| f.retry_after_ms).unwrap_or_default(),
         };
         if overloaded {
-            s.terminal_overload(id.clone(), t, (!direct).then_some("attempt"));
+            let source = if direct {
+                OverloadSource::Direct
+            } else {
+                OverloadSource::FinalAttempt
+            };
+            s.terminal_overload(id.clone(), t, source);
         } else if e.terminal.attempt_count > 0 && s.unresolved.len() < LIMIT {
             s.unresolved.insert(id.clone(), t);
         }
@@ -547,7 +573,7 @@ impl Tracker {
             }
             t.account = t.account.or_else(|| log.account_id.clone());
             s.recovered += 1;
-            s.terminal_overload(id.clone(), t, Some("log"));
+            s.terminal_overload(id.clone(), t, OverloadSource::Log);
         }
     }
 }
