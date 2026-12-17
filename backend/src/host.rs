@@ -71,7 +71,25 @@ pub async fn state_get(
         },
     )
     .await?;
-    Ok(r.record)
+    let mut record = r.record;
+    // v2.1.20–24 persisted extra keys in both settings and job snapshots.
+    // Strip only these retired keys on read; keep API validation strict.
+    if ((ns == "control" && key == "main") || ns == "jobs")
+        && let Some(config) = record
+            .as_mut()
+            .and_then(|row| row.value.get_mut("config"))
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        for name in [
+            "replayEnabled",
+            "replayGuard",
+            "replayRewrite",
+            "attemptRewrite",
+        ] {
+            config.remove(name);
+        }
+    }
+    Ok(record)
 }
 pub async fn state_put<T: Serialize>(
     host: &HostClient,

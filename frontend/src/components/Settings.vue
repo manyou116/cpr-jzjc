@@ -11,7 +11,6 @@ import {
   Info, RefreshCw, RotateCcw, Save, ShieldAlert, SlidersHorizontal, TriangleAlert, Undo2, Upload, UserX,
 } from '@lucide/vue'
 import { api, date, statusLabels } from '../api'
-import ReplayStatus from './ReplayStatus.vue'
 import OverloadStatus from './OverloadStatus.vue'
 import type { Account, Banks, Config, ErrorTrigger, Group, TriggerCode } from '../types'
 
@@ -22,10 +21,6 @@ const uid = useId()
 const id = (name: string) => `${uid}-${name}`
 
 function normalizeFilters(config: Config) {
-  config.replayEnabled ??= false
-  config.replayGuard ??= false
-  config.replayRewrite ??= false
-  config.attemptRewrite ??= false
   config.overloadEnabled ??= true
   config.overloadMinutes ??= [1, 5, 15, 30]
   config.overloadResetMinutes ??= 30
@@ -380,27 +375,6 @@ function save() {
       </div>
       <p v-if="invalidOverload" class="notice tone-danger block" role="alert">{{ invalidOverload }}</p>
       <OverloadStatus :accounts="accounts" :saved-enabled="config.overloadEnabled ?? true" />
-    </section>
-
-    <section class="panel" :aria-labelledby="id('replay')">
-      <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><Fingerprint :size="17" /></span><div>
-          <h3 :id="id('replay')">过载后重放保护</h3>
-          <p>请求最终返回 server_is_overloaded 后，在 15 分钟内识别同一客户端 Key、会话、协议和模型的相同输入。无会话标识时只统计最终过载，不合并不同用户的请求。</p>
-        </div></div>
-        <div class="panel-actions"><ZSwitch v-model="cfg.replayEnabled" label="识别过载后的重放" /></div>
-      </div>
-      <div v-if="cfg.replayEnabled">
-        <ZSwitch v-model="cfg.replayGuard" label="拦截提前重试的相同 HTTP 请求" />
-        <p class="help">仅对上次完成事件直接报告过载、两次都从正文 session_id 或会话请求头识别会话的 Responses HTTP 请求生效。完整正文一致且上游等待时间未结束时，返回 HTTP 429 和剩余等待秒数。</p>
-        <ZSwitch v-model="cfg.replayRewrite" label="重放时在最后一段用户提示词追加空格" />
-        <p class="help">完整正文相同且未被提前重试保护拦截时启用。第一次重放追加 1 个 ASCII 空格，若仍然过载，下一轮追加 2 个，以此递增，最多 64 个。只处理 Responses 的 input 字符串或最后一条 user 消息的字符串 content 或最后一个 input_text，不修改工具调用、系统提示词和无法识别的正文。</p>
-        <p class="help">支持通过客户端元数据、轮次元数据或上下文字段识别的会话。请求最终失败且最后一次尝试明确过载时，确认后的下一次完整正文重放也会改写。成功后重新计数。Chat Completions、WebSocket、超过 8 MiB 的正文及仅靠日志补记的过载只监测。超过 32 MiB 时跳过指纹计算。</p>
-        <ZSwitch v-model="cfg.attemptRewrite" label="CPR 内部尝试过载后，在下一次尝试追加空格" />
-        <p class="help">独立于客户端重放改写。仅对同一请求内连续编号、与首次尝试正文相同的 Responses HTTP 请求生效（不超过 8 MiB）。上一次尝试明确过载才追加，含客户端改写最多 64 个空格。不会主动发起重试。绑定尝试中间件后，即使关闭此开关，宿主也会传递正文。</p>
-        <p class="help">请确认插件已绑定请求中间件、请求尝试和事件观察。统计不保存提示词。修改开关后请保存参数。</p>
-      </div>
-      <ReplayStatus v-if="config.replayEnabled" :accounts="accounts" />
     </section>
 
     <!-- 4. Request error trigger -->

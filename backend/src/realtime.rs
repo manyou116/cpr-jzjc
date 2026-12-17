@@ -9,7 +9,7 @@ use crate::{
 use gateway_plugin_sdk::{
     PluginFault,
     call::{
-        middleware::{MiddlewareBodyFraming, MiddlewareMount},
+        middleware::MiddlewareBodyFraming,
         observation::{Event, RequestCompleted, RequestOutcome},
     },
     client::{AuthorError, Empty, HostClient, PluginBuilder, RequestCall, TypedReply, methods},
@@ -36,7 +36,6 @@ struct Stored {
 /// events whose state write failed only survive in memory (the log poll recovers).
 #[derive(Default)]
 pub struct Inbox {
-    pub replay: crate::replay::Tracker,
     pub overload: crate::overload::Overload,
     pending: Mutex<Stored>,
     // inspect_frames is synchronous. Never retain a HostClient here and never
@@ -251,7 +250,7 @@ pub fn register(
                 ))
             }
         })?
-        .middleware(move |mut call: RequestCall| {
+        .middleware(move |call: RequestCall| {
             let manager = attempt_manager.clone();
             let inbox = attempt_inbox.clone();
             async move {
@@ -265,39 +264,7 @@ pub fn register(
                     return call.next.run(call.request).await;
                 }
                 inbox.overload.init(&call.host).await;
-                let enabled = inbox.overload.replay_options().0;
-                if call.request.head.mount == MiddlewareMount::Request {
-                    if enabled {
-                        let at = host::now();
-                        let (request, sample) = crate::replay::classify(call.request).await;
-                        call.request = request;
-                        let (active, guard, rewrite) = inbox.overload.replay_options();
-                        if active
-                            && let Some(wait) =
-                                inbox
-                                    .replay
-                                    .start(&mut call.request, sample, guard, rewrite, at)
-                        {
-                            return Ok(wait);
-                        }
-                    }
-                    return call.next.run(call.request).await;
-                }
-                if enabled {
-                    inbox.replay.attempt(
-                        &call.request.head.request_id,
-                        call.context.account_id.as_deref().or(call
-                            .request
-                            .head
-                            .account_id
-                            .as_deref()),
-                    );
-                }
-                if enabled && inbox.overload.attempt_rewrite() {
-                    inbox.replay.rewrite_attempt(&mut call.request);
-                }
-                let listening = inbox.overload.listening();
-                if !listening && !enabled {
+                if !inbox.overload.listening() {
                     return call.next.run(call.request).await;
                 }
                 let request_id = call.request.head.request_id.clone();
@@ -318,10 +285,7 @@ pub fn register(
                     ),
                     _ => None,
                 };
-                if enabled && let Some(record) = &record {
-                    inbox.replay.note_error(record, attempt);
-                }
-                if listening && let Some(record) = record {
+                if let Some(record) = record {
                     inbox.overload.observe(&record);
                     capture(
                         &inbox,
@@ -333,7 +297,7 @@ pub fn register(
                     .await;
                 }
                 if let Ok(response) = &mut result
-                    && matches!(response.protocol.as_str(), "openai" | "chat_completions")
+                    && response.protocol == "openai"
                     && let Some(
                         framing @ (MiddlewareBodyFraming::SseEvent
                         | MiddlewareBodyFraming::JsonDocument),
@@ -354,12 +318,7 @@ pub fn register(
                             framing,
                             &frame.payload,
                         ) {
-                            if enabled {
-                                buffer.replay.note_error(&record, attempt);
-                            }
-                            if listening {
-                                buffer.buffer_frame(record);
-                            }
+                            buffer.buffer_frame(record);
                         }
                     })?;
                 }
@@ -371,12 +330,7 @@ pub fn register(
             let inbox = inbox.clone();
             async move {
                 let record = match &call.request {
-                    Event::RequestCompleted(event) => {
-                        if inbox.overload.replay_options().0 {
-                            inbox.replay.finish(event);
-                        }
-                        completed_record(event)
-                    }
+                    Event::RequestCompleted(event) => completed_record(event),
                     Event::WebSocketResponse(event)
                         if event.payload_included
                             && event.protocol == "openai"
@@ -399,12 +353,6 @@ pub fn register(
                     Event::WebSocketResponse(e) => e.provider == "openai",
                 };
                 if openai {
-                    if inbox.overload.replay_options().0
-                        && let Event::WebSocketResponse(event) = &call.request
-                        && let Some(log) = &record
-                    {
-                        inbox.replay.note_error(log, event.attempt_index);
-                    }
                     if let Some(record) = &record {
                         inbox.overload.init(&call.host).await;
                         inbox.overload.observe(record);

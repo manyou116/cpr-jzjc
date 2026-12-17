@@ -79,8 +79,8 @@ class Host:
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
         if protocol_version >= 7:
-            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['request','attempt'],
-                'inputFormats':['openai','chat_completions'],'outputFormats':['openai','chat_completions'],'omitBodyAt':[]}
+            contributes['middleware']={'id':'personal.modeltrace-health.middleware','version':6,'stages':['attempt'],
+                'inputFormats':['openai'],'outputFormats':['openai'],'omitBodyAt':['attempt']}
             contributes['observer']={'id':'personal.modeltrace-health.observer','version':2,'stages':['observation']}
             contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
@@ -127,14 +127,12 @@ class Host:
                 self.pending_callbacks[meta['id']]=meta['parent_id']
             return meta,json.loads(body[r:r+d]) if d else None,body[r+d:]
 
-    def call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000,context_overrides=None,stream_credit=False):
+    def call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000,context_overrides=None):
         i=self.sequence;self.sequence+=2
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
         context.update(context_overrides or {})
         self.send({'type':'call','id':i,'method':method,'context':context},params or {},payload)
-        if stream_credit:
-            self.send({'type':'credit','id':i,'bytes':65536,'frames':4})
         while True:
             meta,data,body=self.receive()
             if meta['type']=='callback':
@@ -1361,183 +1359,6 @@ class Integration(unittest.TestCase):
         self.realtime_error(own)
         self.assertEqual(len(self.host.request('api/jobs')['jobs']),1)
         self.assertEqual(self.host.request('api/jobs')['errorTrigger']['matchedTotal'],0)
-
-    def test_replay_confirmed_final_attempt_sequence(self):
-        self.config(replayEnabled=True,replayRewrite=True,replayGuard=True,attemptRewrite=False,
-                    overloadEnabled=False,triggerErrorCodes=[])
-        original=self.host.callback
-        sent=[]
-        def callback(method,p,body):
-            if method=='host.middleware.next':
-                sent.append((p['body'],body))
-                raise SimulatedFault('mock-overload',code='upstream',http_status=503,
-                                     details={'provider':{'code':'server_is_overloaded'}})
-            return original(method,p,body)
-        self.host.callback=callback
-        body={'client_metadata':{'session_id':'meta'},'input':[{'role':'user','content':'hello'}]}
-        def send(rid,count,request=body):
-            params=dict(body_omitted=False,settings_sources={},settings=None,request_id=rid,
-                        client_key_id='key-test',account_group_ids=[],mount='request',operation='generate',
-                        protocol='openai',endpoint='/v1/responses',transport='http_sse',provider='openai',
-                        model='test',headers=[])
-            with self.assertRaisesRegex(AssertionError,'mock-overload'):
-                self.host.call('middleware.handle',params,raw(request),stage='request',context_overrides={'request_id':rid})
-            expected=copy.deepcopy(request)
-            expected['input'][0]['content']+=' '*count
-            self.assertEqual(sent[-1],('replace',raw(expected)) if count else ('preserve',b''))
-        def attempt(rid):
-            with self.assertRaisesRegex(AssertionError,'mock-overload'):
-                self.realtime_attempt(rid)
-        def finish(rid,success=False,total=1):
-            term=dict(outcome='succeeded' if success else 'failed',send_state='sent',attempt_count=total,
-                      client_status_code=200 if success else 503)
-            event=dict(event_id='end-'+rid,request_id=rid,config_revision=1,operation='generate',provider='openai',
-                       account_id='acct-test',completed_at_ms=int(time.time()*1000),terminal=term,usage={})
-            self.host.call('observer.observe',{'event':'request_completed','data':event},stage='observation',
-                           timeout_ms=2000,context_overrides=dict(request_id=rid,account_id='acct-test'))
-        send('a',0);attempt('a');finish('a')
-        send('b',1);finish('b');attempt('b')  # completion arrives before the attempt error
-        send('c',2);attempt('c');finish('c')
-        send('d',3);finish('d',success=True)
-        send('e',0);attempt('e');finish('e',total=2)  # earlier attempt must not qualify
-        send('f',0);attempt('f');finish('f')
-        send('g',1);attempt('g');finish('g')
-        send('h',0,dict(body,stream=True));finish('h',success=True)
-        status=self.host.request('api/replay')
-        self.assertEqual((status['matched'],status['rewritten'],status['blocked']),(5,4,0))
-        self.assertEqual([r['rewriteCount'] for r in status['events']],[0,1,3,2,1])
-        self.assertEqual([r['decision'] for r in status['events']],
-                         ['bodyChanged']+['rewrittenFromAttempt']*4)
-
-    def test_replay_internal_attempts(self):
-        self.assertFalse(self.host.request('api/bootstrap')['config']['attemptRewrite'])
-        original=self.host.callback
-        seen=[]
-        code='server_is_overloaded'
-        def callback(method,p,body):
-            if method=='host.middleware.next':
-                seen.append((p['body'],body))
-                raise SimulatedFault('mock-attempt',code='upstream',http_status=503,
-                                     details={'provider':{'code':code}})
-            return original(method,p,body)
-        self.host.callback=callback
-        def send(rid,index,body):
-            stage='attempt' if index else 'request'
-            params=dict(body_omitted=False,settings_sources={},settings=None,request_id=rid,
-                        client_key_id='key-test',account_group_ids=[],mount=stage,operation='generate',
-                        protocol='openai',endpoint='/v1/responses',transport='http_sse',provider='openai',
-                        model='test',headers=[])
-            ctx=dict(request_id=rid)
-            if index:
-                account=f'acct-{index}'
-                ctx.update(account_id=account,attempt_id=f'{rid}:{index}')
-                params.update(attempt_index=index,account_id=account)
-            with self.assertRaisesRegex(AssertionError,'mock-attempt'):
-                self.host.call('middleware.handle',params,raw(body),stage=stage,context_overrides=ctx)
-            return seen[-1]
-        body={'input':'hello','session_id':'sample'}
-        keep=('preserve',b'')
-        self.config(replayEnabled=True,replayRewrite=True,overloadEnabled=False,triggerErrorCodes=[])
-        for i in (1,2):self.assertEqual(send('disabled',i,body),keep)
-        self.config(replayEnabled=True,replayRewrite=True,attemptRewrite=True,overloadEnabled=False,triggerErrorCodes=[])
-        self.assertEqual(send('a',0,body),keep)
-        self.assertEqual(send('a',1,body),keep)
-        self.assertEqual(send('a',2,body),('replace',raw(dict(body,input='hello '))))
-        self.assertEqual(send('a',3,body),('replace',raw(dict(body,input='hello  '))))
-        term=dict(outcome='failed',send_state='sent',attempt_count=3,client_status_code=503)
-        event=dict(event_id='end-a',request_id='a',config_revision=1,operation='generate',provider='openai',
-                   account_id='acct-3',completed_at_ms=int(time.time()*1000),terminal=term,
-                   usage={'failure':dict(term,upstream_status_code=503,error_code=code)})
-        self.host.call('observer.observe',{'event':'request_completed','data':event},stage='observation',
-                       timeout_ms=2000,context_overrides=dict(request_id='a',account_id='acct-3'))
-        first=dict(body,input='hello ')
-        self.assertEqual(send('b',0,body),('replace',raw(first)))
-        self.assertEqual(send('b',1,first),keep)
-        self.assertEqual(send('b',2,first),('replace',raw(dict(body,input='hello  '))))
-        code='other_error'
-        self.assertEqual(send('other',1,body),keep)
-        self.assertEqual(send('other',2,body),keep)
-        code='server_is_overloaded'
-        self.assertEqual(send('changed',1,body),keep)
-        self.assertEqual(send('changed',2,dict(body,input='new')),keep)
-        self.assertEqual(send('changed',4,body),keep)
-        status=self.host.request('api/replay')
-        self.assertEqual((status['attemptMatches'],status['attemptRewrites']),(3,3))
-        self.assertEqual((status['matched'],status['rewritten']),(1,1))
-
-    def test_replay_rewrite_decisions(self):
-        self.config(replayEnabled=True,replayRewrite=True,replayGuard=False,triggerErrorCodes=[])
-        original=self.host.callback
-        sent=[]
-        def callback(method,p,body):
-            if method=='host.middleware.next':
-                sent.append((p['body'],body))
-                raise SimulatedFault('mock-overload',code='upstream',http_status=503)
-            return original(method,p,body)
-        self.host.callback=callback
-        def send(body,wait=0,headers=None,blocked=False):
-            rid=f'replay-{len(sent)}'
-            params=dict(body_omitted=False,settings_sources={},settings=None,request_id=rid,
-                        client_key_id='key-test',account_group_ids=[],mount='request',operation='generate',
-                        protocol='openai',endpoint='/v1/responses',transport='http_sse',provider='openai',
-                        model='test',headers=headers or [])
-            if blocked:
-                response,_=self.host.call('middleware.handle',params,raw(body),stage='request',timeout_ms=2500,
-                                          context_overrides={'request_id':rid},stream_credit=True)
-                self.assertEqual(response['status'],429)
-                frame,_,payload=self.host.receive()
-                self.assertEqual(frame['type'],'stream')
-                self.assertIn(b'replay_retry_pending',payload)
-                self.assertEqual(self.host.receive()[0]['type'],'end')
-                return
-            with self.assertRaisesRegex(AssertionError,'mock-overload'):
-                self.host.call('middleware.handle',params,raw(body),stage='request',context_overrides={'request_id':rid})
-            term=dict(outcome='failed',send_state='sent',attempt_count=1,client_status_code=503)
-            event=dict(event_id='event-'+rid,request_id=rid,config_revision=1,operation='generate',provider='openai',
-                       account_id='acct-test',completed_at_ms=int(time.time()*1000),terminal=term,
-                       usage={'failure':dict(term,upstream_status_code=503,error_code='server_is_overloaded',retry_after_ms=wait)})
-            self.host.call('observer.observe',{'event':'request_completed','data':event},stage='observation',
-                           timeout_ms=2000,context_overrides=dict(request_id=rid,account_id='acct-test'))
-        body=dict(session_id='sample',input='hello')
-        send(body)
-        self.assertEqual(sent[-1],('preserve',b''))
-        for i in range(1,67):
-            send(body)
-            self.assertEqual(sent[-1][0],'replace')
-            self.assertEqual(json.loads(sent[-1][1]),dict(body,input='hello'+' '*min(i,64)))
-        send(dict(body,stream=True))
-        self.assertEqual(sent[-1],('preserve',b''))
-        self.config(replayEnabled=True,replayRewrite=True,replayGuard=True,triggerErrorCodes=[])
-        messages=[{'role':'system','content':'keep'}, {'role':'user','content':[
-            {'type':'input_text','text':'keep'}, {'type':'input_text','text':'你好 "test"'},
-            {'type':'input_image','image_url':'image'}]}, {'type':'function_call','arguments':'{}'}]
-        for case,headers in [({'client_metadata':{'session_id':'meta'}},[]),
-                             ({'context':{'session_id':'ctx'}},[]),
-                             ({'turn_metadata':json.dumps({'session_id':'turn'})},[]),
-                             ({},[{'name':'x-codex-turn-metadata','value':list(b'{"session_id":"hdr"}')}])]:
-            case['input']=messages
-            send(case,60000,headers);send(case,0,headers)
-            expected=copy.deepcopy(case)
-            expected['input'][1]['content'][1]['text']+=' '
-            self.assertEqual(sent[-1],('replace',raw(expected)))
-        image=dict(session_id='image',input=[{'role':'user','content':'history'},
-                          {'role':'user','content':[{'type':'input_image'}]}])
-        send(image);send(image)
-        self.assertEqual(sent[-1],('preserve',b''))
-        status=self.host.request('api/replay')
-        self.assertEqual((status['matched'],status['rewritten']),(72,70))
-        self.assertEqual([r['decision'] for r in status['events'][:6]],
-                         ['notEditable']+['rewritten']*4+['bodyChanged'])
-        guarded=dict(session_id='direct',input='guard')
-        send(guarded,60000)
-        before=len(sent)
-        send(guarded,blocked=True)
-        self.assertEqual(len(sent),before)
-        self.assertEqual(self.host.request('api/replay')['events'][0]['decision'],'blocked')
-        self.config(replayEnabled=True,replayRewrite=False,replayGuard=False,triggerErrorCodes=[])
-        send(guarded)
-        self.assertEqual(sent[-1],('preserve',b''))
-        self.assertEqual(self.host.request('api/replay')['events'][0]['decision'],'disabled')
 
     def realtime_attempt(self,request='attempt-live'):
         return self.host.call('middleware.handle',{'body_omitted':True,'settings_sources':{},'settings':None,

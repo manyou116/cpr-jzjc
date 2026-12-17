@@ -9,7 +9,6 @@ mod manager;
 mod overload;
 mod progress;
 mod realtime;
-mod replay;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -53,7 +52,6 @@ fn registration() -> ManagementRegistration {
         ("GET", "api/models"),
         ("GET", "api/jobs"),
         ("GET", "api/overload"),
-        ("GET", "api/replay"),
         ("POST", "api/overload"),
         ("GET", "api/progress"),
         ("GET", "api/report"),
@@ -294,9 +292,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 // Display-only host queries do not touch the detection engine.
                 let h = &call.host;
-                if method == "GET" && call.request.path == "api/replay" {
-                    return management::reply(Ok(avoidance.replay.status()), &method, &request_query);
-                }
                 if call.request.path == "api/overload" {
                     let action = if method == "POST" {Some(serde_json::from_slice::<Value>(&call.payload).unwrap_or_default())} else {None};
                     return management::reply(avoidance.overload.manage(h,action.as_ref()).await,&method,&request_query);

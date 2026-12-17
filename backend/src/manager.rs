@@ -137,9 +137,6 @@ impl Manager {
             Some(host::state_put(host, "control", "main", &self.control, self.version).await?);
         if let Some(inbox) = &self.realtime_inbox {
             inbox.overload.configure(&self.control.config);
-            if !self.control.config.replay_enabled {
-                inbox.replay.clear();
-            }
         }
         self.publish(None);
         Ok(())
@@ -1309,18 +1306,7 @@ impl Manager {
     /// for accounts whose configured status or error code was observed. Failures to
     /// read the log are recorded for the page but never stop other work.
     async fn poll_error_triggers(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        let replay = self.control.config.replay_enabled;
-        let detection = !self.control.config.trigger_error_codes.is_empty();
-        if !detection {
-            if replay
-                && self.remaining() >= std::time::Duration::from_secs(8)
-                && let Some(inbox) = &self.realtime_inbox
-                && inbox.replay.needs_reconciliation()
-                && let Ok(records) =
-                    host::request_logs(host, now().saturating_sub(TRIGGER_LOOKBACK_MS)).await
-            {
-                inbox.replay.reconcile(&records);
-            }
+        if self.control.config.trigger_error_codes.is_empty() {
             return Ok(());
         }
         if self.remaining() < std::time::Duration::from_secs(8) {
@@ -1349,9 +1335,6 @@ impl Manager {
                 return Ok(());
             }
         };
-        if replay && let Some(inbox) = &self.realtime_inbox {
-            inbox.replay.reconcile(&records);
-        }
         self.control.error_trigger.since = Some(started);
         self.consume_error_records(host, records, started, previous_error, previous_since)
             .await
