@@ -85,6 +85,7 @@ impl Default for Control {
 }
 pub struct Manager {
     pub control: Control,
+    pub protection: crate::protection::Protection,
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     pub loaded: bool,
@@ -101,6 +102,7 @@ impl Manager {
     pub fn new(progress: Arc<Progress>) -> Self {
         Self {
             control: Control::default(),
+            protection: Default::default(),
             version: None,
             jobs: vec![],
             loaded: false,
@@ -148,6 +150,47 @@ impl Manager {
         self.progress.set_trigger(self.trigger_status());
     }
     async fn save_job(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        self.persist_job(host, i).await?;
+        if self.jobs[i].0.protection_action.as_deref() == Some("pending") {
+            self.commit_protection(host, i).await?;
+        }
+        self.publish(Some(i));
+        Ok(())
+    }
+    async fn commit_protection(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        let action = match self
+            .protection
+            .apply(host, &self.jobs[i].0, self.control.config_revision)
+            .await
+        {
+            Ok(action) => action,
+            Err(e) => {
+                self.loaded = false;
+                return Err(e);
+            }
+        };
+        let j = &mut self.jobs[i].0;
+        if let Some(r) = self
+            .protection
+            .records
+            .get(&j.account_id)
+            .filter(|r| r.last_job_id == j.id)
+        {
+            let p = &j.config.protection;
+            j.protection_window = Some(ProtectionWindow {
+                first_paused_at: r.first_paused_at,
+                paused_until: r.paused_until,
+                next_check_at: (action != "recovered"
+                    && p.enabled
+                    && p.auto_check
+                    && r.next_check_at < r.paused_until)
+                    .then_some(r.next_check_at),
+            });
+        }
+        j.protection_action = Some(action);
+        self.persist_job(host, i).await
+    }
+    async fn persist_job(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
         let (j, v) = &mut self.jobs[i];
         match host::state_put(host, "jobs", &j.id, j, *v).await {
             Ok(version) => *v = Some(version),
@@ -156,7 +199,6 @@ impl Manager {
                 return Err(error);
             }
         }
-        self.publish(Some(i));
         Ok(())
     }
     async fn save_probe_job(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
@@ -180,6 +222,7 @@ impl Manager {
         }
         self.loaded = false;
         self.jobs.clear();
+        self.protection.load(host).await?;
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
                 Config::strip_legacy_mode(config);
@@ -220,6 +263,7 @@ impl Manager {
         }
         for i in 0..self.jobs.len() {
             if self.jobs[i].0.status == "interrupted"
+                || self.jobs[i].0.protection_action.as_deref() == Some("pending")
                 || self.jobs[i].0.disable_state == "cancelled"
                 || self.jobs[i].0.group_state == "cancelled"
                 || self.jobs[i].0.disable_state == "failed"
@@ -380,7 +424,7 @@ impl Manager {
             let failure = j.attempts.last().and_then(|a| a.diagnostics.as_ref())
                 .and_then(|d| d.failure.as_ref()).filter(|_| j.status == "failed" || j.waiting_for_retry());
             let score = j.rounds.last().and_then(|r|r.score.as_ref());
-            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+            json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"protectionAction":j.protection_action,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
         }).collect()
     }
     /// Decodes the job's bank into the in-process scoring cache (once per bank).
@@ -394,7 +438,16 @@ impl Manager {
             return Ok(detector);
         }
         let bytes = banks::read(host, &bank).await?;
-        self.engine.load(&bank.hash, &bytes)
+        // Bank decompression must not occupy the same executor as the scheduler.
+        let mut engine = std::mem::take(&mut self.engine);
+        let (engine, result) = tokio::task::spawn_blocking(move || {
+            let result = engine.load(&bank.hash, &bytes);
+            (engine, result)
+        })
+        .await
+        .map_err(|_| fault("指纹库加载线程异常"))?;
+        self.engine = engine;
+        result
     }
     pub async fn set_config(
         &mut self,
@@ -404,6 +457,16 @@ impl Manager {
     ) -> Result<(), PluginFault> {
         if revision != self.control.config_revision {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
+        }
+        if config.protection.enabled != self.control.config.protection.enabled
+            && self
+                .jobs
+                .iter()
+                .any(|(j, _)| j.active() || j.actions_pending())
+        {
+            return Err(fault(
+                "检测或账户操作尚未结束，请先等待或取消，再切换临时暂停模式",
+            ));
         }
         config.retention_days = HISTORY_RETENTION_DAYS;
         config
@@ -475,10 +538,40 @@ impl Manager {
         if cfg.key_id.is_empty() {
             return Err(fault("请先在参数配置页选择计量Key"));
         }
-        Self::validate_target_group(host, &cfg, false).await?;
+        if !cfg.protection.enabled && source != "recovery" && source != "recovery_auto" {
+            Self::validate_target_group(host, &cfg, false).await?;
+        }
         let rows = host::accounts(host).await?;
         let mut selected = vec![];
+        let automatic = source == "recovery_auto";
+        let input_source = source;
         for id in &ids {
+            let lease = self.protection.active(id);
+            // Keep the original manual request idempotent even when its result
+            // moved the account into or out of recovery between HTTP retries.
+            if matches!(input_source, "manual" | "recovery") {
+                let key = format!(
+                    "j-{}",
+                    &banks::hash(format!("{input_source}:{request}:{id}").as_bytes())[..32]
+                );
+                if self.control.job_ids.contains(&key) {
+                    selected.push((key, None));
+                    continue;
+                }
+            }
+            let source = if lease.is_some() {
+                if matches!(input_source, "schedule" | "error_code") {
+                    continue;
+                }
+                "recovery"
+            } else if automatic {
+                continue;
+            } else if input_source == "recovery" {
+                return Err(fault("账号已不在暂停名单中"));
+            } else {
+                input_source
+            };
+            let id_source = if automatic { source } else { input_source };
             let legacy = format!(
                 "j-{}",
                 &banks::hash(format!("{request}:{id}").as_bytes())[..32]
@@ -494,39 +587,63 @@ impl Manager {
             } else {
                 format!(
                     "j-{}",
-                    &banks::hash(format!("{source}:{request}:{id}").as_bytes())[..32]
+                    &banks::hash(format!("{id_source}:{request}:{id}").as_bytes())[..32]
                 )
             };
             if self.control.job_ids.contains(&existing) {
                 selected.push((existing, None));
                 continue;
             }
-            let a = rows
-                .iter()
-                .find(|a| a.id == *id)
-                .ok_or_else(|| fault(format!("账户已不存在：{id}")))?;
+            let Some(a) = rows.iter().find(|a| a.id == *id) else {
+                if automatic {
+                    continue;
+                }
+                return Err(fault(format!("账户已不存在：{id}")));
+            };
+            if automatic && (!a.supported || !a.enabled) {
+                continue;
+            }
             if !a.supported || !a.enabled {
                 return Err(fault(format!("账户未启用或不支持检测：{}", a.name)));
             }
-            if self
-                .jobs
-                .iter()
-                .any(|(j, _)| j.account_id == *id && j.source == source && j.active())
-            {
-                if source == "schedule" {
+            if self.jobs.iter().any(|(j, _)| {
+                j.account_id == *id
+                    && if cfg.protection.enabled || lease.is_some() || j.source == "recovery" {
+                        j.active() || j.actions_pending()
+                    } else {
+                        j.source == source && j.active()
+                    }
+            }) {
+                if source == "schedule" || automatic {
                     continue;
                 }
-                return Err(fault(format!("账户已有手动检测任务：{}", a.name)));
+                return Err(fault(format!("账户已有检测或处理任务：{}", a.name)));
             }
-            selected.push((existing, Some(a.clone())));
+            selected.push((
+                existing,
+                Some((a.clone(), source, lease.map(|r| r.last_job_id.clone()))),
+            ));
         }
         self.prune(host).await?;
         let mut submitted = vec![];
         for (id, account) in selected {
             submitted.push(id.clone());
-            let Some(a) = account else {
+            let Some((a, source, generation)) = account else {
                 continue;
             };
+            let mut task_config = cfg.clone();
+            // Even after protection is switched off, an outstanding lease may
+            // be checked manually. Never run legacy host mutations on recovery.
+            if generation.is_some() {
+                task_config.auto_disable = false;
+                task_config.auto_move_group = false;
+                task_config.request_rejected_action = RequestRejectedAction::Continue;
+                task_config.trigger_pending_group_id.clear();
+                task_config.trigger_auto_restore = false;
+                if !cfg.protection.enabled {
+                    task_config.protection.renew = false;
+                }
+            }
             let job = Job {
                 id: id.clone(),
                 account_id: a.id,
@@ -538,7 +655,12 @@ impl Manager {
                 created_at: now(),
                 finished_at: None,
                 next_at: 0,
-                config: cfg.clone(),
+                protection_revision: (cfg.protection.enabled || generation.is_some())
+                    .then_some(self.control.config_revision),
+                protection_generation: generation,
+                protection_action: None,
+                protection_window: None,
+                config: task_config,
                 bank_hash: None,
                 bank_commit: None,
                 engine_commit: banks::engine_commit(),
@@ -961,6 +1083,11 @@ impl Manager {
         i: usize,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), PluginFault> {
+        if self.control.config.protection.enabled
+            || self.protection.active(&self.jobs[i].0.account_id).is_some()
+        {
+            return Err(fault("临时保护模式不执行系统停用"));
+        }
         if !self.jobs[i].0.can_disable() {
             return Err(fault("任务未满足已配置的关闭调度条件"));
         }
@@ -1019,6 +1146,11 @@ impl Manager {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), PluginFault> {
         let job = &self.jobs[i].0;
+        if self.control.config.protection.enabled
+            || self.protection.active(&job.account_id).is_some()
+        {
+            return Err(fault("临时保护模式不执行自动移组"));
+        }
         let restore = job.should_restore_group();
         if !restore && (job.verdict != "degraded" || !job.config.auto_move_group) {
             return Err(fault("任务未满足已配置的移组条件"));
@@ -1157,6 +1289,45 @@ impl Manager {
         self.jobs.iter().any(|(j, _)| j.active() && j.next_at <= at)
     }
 
+    async fn schedule_recovery(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        let cfg = &self.control.config.protection;
+        if !cfg.enabled || !cfg.auto_check {
+            return Ok(());
+        }
+        let at = now();
+        let busy: BTreeSet<_> = self
+            .jobs
+            .iter()
+            .filter(|(j, _)| j.active() || j.actions_pending())
+            .map(|(j, _)| &j.account_id)
+            .collect();
+        let mut due: Vec<_> = self
+            .protection
+            .records
+            .iter()
+            .filter(|(id, r)| r.active(at) && r.next_check_at <= at && !busy.contains(id))
+            .map(|(id, r)| (r.next_check_at, id.clone()))
+            .collect();
+        due.sort();
+        if due.is_empty() {
+            return Ok(());
+        }
+        // Chunking prevents one delayed account from blocking every other due lease.
+        for group in due.chunks(500) {
+            if self.remaining() < Duration::from_secs(6) {
+                break;
+            }
+            let ids = group.iter().map(|(_, id)| id.clone()).collect();
+            self.submit(
+                host,
+                ids,
+                &format!("recheck-{}", uuid::Uuid::new_v4()),
+                "recovery_auto",
+            )
+            .await?;
+        }
+        Ok(())
+    }
     /// Run one fair pass. Only the host maintenance entry can create automatic
     /// jobs. A UI dispatch and continuations only advance already saved work.
     pub async fn tick(
@@ -1173,6 +1344,16 @@ impl Manager {
         self.recover_interrupted(host).await?;
         if maintenance {
             self.prune(host).await?;
+            self.protection.gc(host).await?;
+            let recovery_error = match self.schedule_recovery(host).await {
+                Ok(()) => None,
+                Err(e) if self.loaded => Some(e.message),
+                Err(e) => return Err(e),
+            };
+            if self.protection.error != recovery_error {
+                self.protection.error = recovery_error;
+                self.protection.filter.changed();
+            }
             self.poll_error_triggers(host).await?;
         }
         for i in 0..self.jobs.len() {
@@ -1194,24 +1375,29 @@ impl Manager {
             self.save(host).await?;
             let rows = host::accounts(host).await?;
             let s = &self.control.config.schedule;
-            let ids =
-                rows.iter()
-                    .filter(|a| {
-                        a.enabled
-                            && a.supported
-                            && if s.scope == "ids" {
-                                s.account_ids.contains(&a.id)
-                            } else {
-                                a.matches(&s.filter)
-                            }
+            let ids = rows
+                .iter()
+                .filter(|a| {
+                    a.enabled
+                        && self.protection.active(&a.id).is_none()
+                        && a.supported
+                        && if s.scope == "ids" {
+                            s.account_ids.contains(&a.id)
+                        } else {
+                            a.matches(&s.filter)
+                        }
+                })
+                .filter(|a| {
+                    !self.jobs.iter().any(|(j, _)| {
+                        j.active()
+                            && (self.control.config.protection.enabled
+                                || j.source == "recovery"
+                                || j.source == "schedule")
+                            && j.account_id == a.id
                     })
-                    .filter(|a| {
-                        !self.jobs.iter().any(|(j, _)| {
-                            j.active() && j.source == "schedule" && j.account_id == a.id
-                        })
-                    })
-                    .map(|a| a.id.clone())
-                    .collect::<Vec<_>>();
+                })
+                .map(|a| a.id.clone())
+                .collect::<Vec<_>>();
             let result = if ids.is_empty() {
                 Ok(vec![])
             } else {
@@ -1344,6 +1530,8 @@ impl Manager {
         let reserve = self.effective_reserve(Self::finish_reserve(limit));
         let mut candidates = ready.into_iter().peekable();
         let mut probes = JoinSet::new();
+        let mut recovering = 0usize;
+        let recovery_limit = self.control.config.protection.concurrency as usize;
         let mut deferred = false;
         loop {
             while probes.len() < limit && !deferred && self.remaining() >= Duration::from_secs(6) {
@@ -1356,10 +1544,16 @@ impl Manager {
                     break;
                 }
                 candidates.next();
+                // Skipped indices remain unvisited for the next wave.
+                let recovery = self.jobs[i].0.source == "recovery";
+                if recovery && recovering >= recovery_limit {
+                    continue;
+                }
                 visited.insert(i);
                 self.last_job_source = Some(self.jobs[i].0.source.clone());
                 match self.begin_probe(host, i, reserve).await {
                     Ok(Some(task)) => {
+                        recovering += usize::from(recovery);
                         probes.spawn(task.run());
                     }
                     Ok(None) => deferred = self.jobs[i].0.active(),
@@ -1383,6 +1577,7 @@ impl Manager {
                     .iter()
                     .position(|(j, _)| j.id == id)
                     .ok_or_else(|| fault("探针任务返回了未知任务"))?;
+                recovering -= usize::from(self.jobs[index].0.source == "recovery");
                 self.record_probe(host, index, outcome).await?;
                 received.push(index);
                 // Persist all available receipts before doing any scoring.
@@ -1565,6 +1760,9 @@ impl Manager {
             }) else {
                 continue;
             };
+            if self.protection.active(&account.id).is_some() {
+                continue;
+            }
             // One check per account: skip while any detection runs, and for
             // the cooldown after the previous log-triggered check started.
             let busy = self.jobs.iter().any(|(j, _)| {
@@ -1704,7 +1902,10 @@ impl Manager {
         let deadline = self.deadline.unwrap() - std::time::Duration::from_millis(150);
         let scoring = async {
             let detector = self.prepare_score(host, i).await?;
-            crate::engine::score(&detector, &self.jobs[i].0.samples)
+            let samples = self.jobs[i].0.samples.clone();
+            tokio::task::spawn_blocking(move || crate::engine::score(&detector, &samples))
+                .await
+                .map_err(|_| fault("指纹评分线程异常"))?
         };
         let score = match tokio::time::timeout_at(deadline, scoring).await {
             Ok(result) => result?,
@@ -1811,8 +2012,24 @@ impl Manager {
             );
             return self.save_job(host, i).await.map(|()| None);
         }
+        if let Some(generation) = &self.jobs[i].0.protection_generation
+            && !self
+                .protection
+                .active(&self.jobs[i].0.account_id)
+                .is_some_and(|r| r.last_job_id == *generation)
+        {
+            return Err(fault("暂停已解除、到期或版本已变化，不再复检"));
+        }
         if self.jobs[i].0.status == "queued" {
             let ident = self.check_identity(host, i).await?;
+            if self.jobs[i].0.source == "recovery"
+                && !self
+                    .protection
+                    .active(&self.jobs[i].0.account_id)
+                    .is_some_and(|r| r.same_identity(&ident))
+            {
+                return Err(fault("账户身份已变化，停止自动恢复"));
+            }
             let bank = self.active_bank();
             self.jobs[i].0.identity = Some(ident);
             self.jobs[i].0.bank_hash = Some(bank.hash);

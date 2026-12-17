@@ -40,6 +40,7 @@ async function showSection(key: string) {
 }
 
 function normalizeFilters(config: Config) {
+  config.protection ??= { enabled:false, hours:12, maxHours:24, renew:true, autoCheck:true, firstMinutes:30, intervalMinutes:60, concurrency:2, earlyRelease:true }
   config.triggerPlans ??= []
   config.triggerGroups ??= []
   const filter = config.schedule.filter
@@ -66,6 +67,17 @@ function parseAliases(text: string): Record<string, string> | null {
 
 const cfg = ref<Config>(clone(props.config))
 normalizeFilters(cfg.value)
+function setProtection(enabled: boolean) {
+  cfg.value.protection.enabled=enabled
+  if (enabled) Object.assign(cfg.value, { autoDisable:false, autoMoveGroup:false, requestRejectedAction:'continue', triggerPendingGroupId:'', triggerAutoRestore:false })
+}
+const guardNumbers = [
+  {key:'hours', label:'单次暂停（小时）', max:720},
+  {key:'maxHours', label:'最长连续暂停（小时）', max:720},
+  {key:'firstMinutes', label:'首次复检等待（分钟）', max:43200},
+  {key:'intervalMinutes', label:'后续复检间隔（分钟）', max:43200},
+  {key:'concurrency', label:'恢复检测并发', max:16},
+] as const
 const aliases = ref(aliasText(cfg.value))
 const codesText = ref(cfg.value.triggerErrorCodes.join(', '))
 const models = ref<string[]>([])
@@ -236,6 +248,10 @@ async function fetchModels() {
   try { models.value = (await api.models(cfg.value.keyId)).models } catch (e) { emit('error', (e as Error).message) } finally { loadingModels.value = false }
 }
 function save() {
+  const p = cfg.value.protection
+  if (guardNumbers.some(({key,max})=>!Number.isInteger(p[key]) || p[key]<1 || p[key]>max) || p.maxHours<p.hours || (p.enabled && p.autoCheck && p.firstMinutes>=p.hours*60)) {
+    showSection('actions'); emit('error','请填写有效的暂停和复检参数。连续上限不得短于单次暂停，首次复检须早于暂停到期。'); return
+  }
   if (restoreError.value) { showSection('trigger'); emit('error', restoreError.value); return }
   if (invalidCodes.value.length) { showSection('trigger'); emit('error', `无效触发错误码 · ${invalidCodes.value.join('、')}`); return }
   const mapping = parseAliases(aliases.value)
@@ -335,7 +351,7 @@ function save() {
         </div>
         <div class="field span-all">
           <span class="field-label">请求被拒绝后的处理</span>
-          <ZSelect v-model="cfg.requestRejectedAction" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
+          <ZSelect v-model="cfg.requestRejectedAction" :disabled="cfg.protection.enabled" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
           <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
         </div>
         <div class="field span-all">
@@ -349,22 +365,50 @@ function save() {
     <!-- 3. Actions after confirmation -->
     <section v-if="currentSection === 'actions'" ref="panel" class="panel actions" tabindex="-1" :aria-labelledby="id('actions')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">确认降智后的处理</h3><p>达到确认轮数后自动执行；两项可同时开启，分别执行。</p></div></div>
+        <div class="panel-title"><span class="panel-icon"><UserX :size="17" /></span><div><h3 :id="id('actions')">确认降智后的处理</h3><p>临时暂停只过滤业务调度，不关闭系统账户。未启用时可使用原有停用和移组策略。</p></div></div>
       </div>
       <div class="options">
-        <div class="option" :class="{ on: cfg.autoDisable }">
+        <div class="option" :class="{ on: cfg.protection.enabled }">
+          <div class="option-main">
+            <ZSwitch :model-value="cfg.protection.enabled" label="确认降智后临时暂停调度" @update:model-value="setProtection" />
+            <span class="help option-help">仅在确认降智后生效。开启会同时关闭系统停用、自动移组、检测前移组和请求拒绝停用。关闭后存量暂停不再自动复检，保留到期或手动解除。</span>
+          </div>
+        </div>
+        <div v-if="!cfg.protection.enabled" class="option" :class="{ on: cfg.autoDisable }">
           <div class="option-main">
             <ZSwitch v-model="cfg.autoDisable" label="确认降智后自动关闭该账户调度" />
             <span class="help option-help">账户停止接收调度，需由管理员在宿主中手动恢复。</span>
           </div>
         </div>
-        <div class="option" :class="{ on: cfg.autoMoveGroup }">
+        <div v-if="!cfg.protection.enabled" class="option" :class="{ on: cfg.autoMoveGroup }">
           <div class="option-main">
             <ZSwitch v-model="cfg.autoMoveGroup" label="确认降智后移入指定分组" />
             <span class="help option-help">把账户移入目标分组，便于集中隔离与复查。</span>
           </div>
         </div>
       </div>
+      <template v-if="cfg.protection.enabled">
+        <div class="notice tone-warning block"><TriangleAlert :size="15"/><span>请在 CPR 高级设置中核对「账号调度」的绑定范围及失败策略。同一范围只能绑定一个调度插件。到期解除不代表检测已恢复。</span></div>
+        <div class="grid">
+          <div v-for="f in guardNumbers.slice(0,2)" :key="f.key" class="field">
+            <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
+            <input :id="id(f.key)" v-model.number="cfg.protection[f.key]" class="control" type="number" min="1" :max="f.max" required>
+          </div>
+          <ZSwitch v-model="cfg.protection.renew" label="再次确认降智后续期" />
+          <ZSwitch v-model="cfg.protection.earlyRelease" label="复检未降智后提前解除" />
+          <span class="help span-all">连续上限从首次暂停起算，不因续期重置。暂停时长与上限仅用于新周期，失败和证据不足不续期。</span>
+        </div>
+        <div class="options"><div class="option" :class="{ on: cfg.protection.autoCheck }"><div class="option-main">
+          <ZSwitch v-model="cfg.protection.autoCheck" label="启用自动恢复检测" />
+          <span class="help option-help">沿用当前检测参数，共享全局并发。关闭后仍可手动复检，已有期限不会延长。</span>
+        </div></div></div>
+        <div v-if="cfg.protection.autoCheck" class="grid">
+          <div v-for="f in guardNumbers.slice(2)" :key="f.key" class="field">
+            <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
+            <input :id="id(f.key)" v-model.number="cfg.protection[f.key]" class="control" type="number" min="1" :max="f.max" required>
+          </div>
+        </div>
+      </template>
       <div class="normal-group">
         <span class="field-label">降智目标分组</span>
         <ZSelect v-model="cfg.targetGroupId" class="normal-select" :options="targetOptions" placeholder="选择已有分组" aria-label="降智目标分组" />
@@ -410,7 +454,7 @@ function save() {
       </div>
       <div class="field pending-group">
         <span class="field-label">检测前移入待测试分组</span>
-        <ZSelect v-model="cfg.triggerPendingGroupId" class="normal-select" :options="pendingOptions" placeholder="不移组（默认）" aria-label="检测前移入待测试分组" />
+        <ZSelect v-model="cfg.triggerPendingGroupId" :disabled="cfg.protection.enabled" class="normal-select" :options="pendingOptions" placeholder="不移组（默认）" aria-label="检测前移入待测试分组" />
         <span class="help">仅对通过上述筛选和冷却检查的日志触发任务生效。移组校验失败时停止本次检测，原因见检测历史。</span>
       </div>
       <template v-if="cfg.triggerPendingGroupId">

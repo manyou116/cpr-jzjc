@@ -135,6 +135,7 @@ pub struct Config {
     pub failure_retries: u32,
     pub request_rejected_action: RequestRejectedAction,
     pub retry_delay_seconds: u32,
+    pub protection: crate::protection::Settings,
     pub auto_disable: bool,
     pub auto_move_group: bool,
     pub target_group_id: String,
@@ -192,6 +193,7 @@ impl Default for Config {
             failure_retries: 4,
             request_rejected_action: RequestRejectedAction::Continue,
             retry_delay_seconds: 10,
+            protection: Default::default(),
             auto_disable: false,
             auto_move_group: false,
             target_group_id: String::new(),
@@ -222,6 +224,16 @@ impl Config {
     }
 
     pub fn validate(&self, model_ids: &[String]) -> Result<(), String> {
+        self.protection.validate()?;
+        if self.protection.enabled
+            && (self.auto_disable
+                || self.auto_move_group
+                || !self.trigger_pending_group_id.is_empty()
+                || self.trigger_auto_restore
+                || matches!(self.request_rejected_action, RequestRejectedAction::Disable))
+        {
+            return Err("临时暂停与系统停用、自动移组、检测前移组及请求被拒绝后停用互斥".into());
+        }
         if self.target_group_id.len() > 128
             || self.target_group_id.chars().any(char::is_whitespace)
             || self.target_group_id.chars().any(char::is_control)
@@ -581,6 +593,13 @@ pub struct ProbeOutcome {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ProtectionWindow {
+    pub first_paused_at: u64,
+    pub paused_until: u64,
+    pub next_check_at: Option<u64>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Job {
     pub id: String,
     pub account_id: String,
@@ -607,6 +626,14 @@ pub struct Job {
     pub pending_probe: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_outcome: Option<ProbeOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection_window: Option<ProtectionWindow>,
     pub disable_state: String,
     #[serde(default)]
     pub disable_error: Option<String>,
@@ -711,9 +738,10 @@ impl Job {
                 }))
     }
     pub fn actions_pending(&self) -> bool {
-        [&self.disable_state, &self.group_state]
-            .iter()
-            .any(|s| ["pending", "attempting"].contains(&s.as_str()))
+        self.protection_action.as_deref() == Some("pending")
+            || [&self.disable_state, &self.group_state]
+                .iter()
+                .any(|s| ["pending", "attempting"].contains(&s.as_str()))
     }
     pub fn should_restore_group(&self) -> bool {
         self.source == "error_code"
@@ -788,6 +816,12 @@ impl Job {
             && self.attempts.last().is_some_and(|a| a.error.is_some())
     }
     pub fn finish(&mut self, status: &str, verdict: &str, message: impl Into<String>, now: u64) {
+        if self.protection_revision.is_some()
+            && (self.protection_generation.is_some()
+                || (status == "completed" && verdict == "degraded"))
+        {
+            self.protection_action = Some("pending".into());
+        }
         self.status = status.into();
         self.verdict = verdict.into();
         self.message = message.into();

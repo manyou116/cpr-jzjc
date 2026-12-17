@@ -78,6 +78,10 @@ class Host:
         command=[str(binary)]
         self.process=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env)
         contributes={name:{'id':'personal.modeltrace-health.'+name,'version':version,'stages':[name]} for name,version in [('management',2),('maintenance',1)]}
+        # Upgrade tests also launch legacy releases that have no scheduler.
+        package_manifest=Path(binary).parent.parent/'plugin.json'
+        if not package_manifest.is_file() or 'scheduler' in json.loads(package_manifest.read_text())['contributes']:
+            contributes['scheduler']={'id':'personal.modeltrace-health.scheduler','version':4,'stages':['scheduling']}
         self.send({'type':'hello','handshake':{'protocol_version':protocol_version,'artifact_sha256':'a'*64,'plugin_id':'personal.modeltrace-health','instance_id':'test','generation':1,'incarnation':'test-run','contributes':contributes}}, {})
         ready,_,_=self.receive();assert ready['type']=='ready',ready
         self.call_budgets=ready.get('call_budgets',{})
@@ -126,6 +130,8 @@ class Host:
         i=self.sequence;self.sequence+=2
         self.receive_timeout=timeout_ms/1000+5
         context={'call_id':i,'instance_id':'test','generation':1,'incarnation':'test-run','stage':stage,'timeout_ms':timeout_ms,'resource_stream':False,'resource_scope_id':f'scope-{i}','request_id':None,'attempt_id':None,'account_id':None,'credential_revision':None}
+        if stage=='scheduling':
+            context.update(timeout_ms=2000,request_id=params['request_id'],attempt_id=f"{params['request_id']}:{params['attempt_index']}")
         self.send({'type':'call','id':i,'method':method,'context':context},params or {},payload)
         return i
 
@@ -315,6 +321,146 @@ class Integration(unittest.TestCase):
         self.host.request('api/banks/builtin',{})
         cfg=dict(degradedModels=[m['id'] for m in json.loads(self.host.bank)['models']],lowConfidencePercent=0,degradedPercent=0)
         cfg.update(overrides);return self.config(**cfg)
+
+    def schedule_decision(self,ids=('acct-test','other'),provider='openai'):
+        candidates=[dict(account_id=i,session_bound=False,role='ordinary',available=True,weight=100,in_flight=0,maximum_concurrency=2) for i in ids]
+        req=dict(request_id='fixture-1',attempt_index=1,provider=provider,model='test',candidates=candidates)
+        return self.host.call('policy.schedule_account',req,stage='scheduling')[0]
+
+    def lease(self):
+        return self.host.request('api/protection')['protections'][0]
+
+    def restart_lease(self,**updates):
+        self.host.close();state=copy.deepcopy(self.host.state)
+        for (ns,_),r in state.items():
+            if ns=='protection' and 'acct-test' in r['value']:r['value']['acct-test'].update(updates)
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.host.request('api/bootstrap')
+
+    def test_protection_scheduler_and_recovery(self):
+        self.confirmed_config(protection={'enabled':True})
+        job=self.submit()
+        self.assertEqual(self.schedule_decision(),{'decision':'delegate'})
+        self.host.tick()
+        first=self.lease()
+        self.assertEqual(self.submit(),job)
+        self.assertEqual(first['lastJobId'],job)
+        self.assertEqual(first['pausedUntil']-first['firstPausedAt'],43200000)
+        self.assertEqual(first['nextCheckAt']-first['firstPausedAt'],1800000)
+        self.assertEqual(self.schedule_decision(),{'decision':'delegate_filtered','exclude_account_ids':['acct-test']})
+        self.assertEqual(self.schedule_decision(['other']),{'decision':'delegate'})
+        self.assertEqual(self.schedule_decision(provider='xai'),{'decision':'delegate'})
+        self.assertEqual(self.host.request('api/protection/status')['filtered'],1)
+        self.host.request('api/delete',{'id':job})
+        self.restart_lease(nextCheckAt=1)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        # Make the request model exempt under the existing detector rules.
+        target=json.loads(self.host.bank)['models'][0]['id']
+        self.config(degradedModels=[target],aliases={'gpt-6.1-sol':target})
+        self.host.tick()
+        self.assertEqual([p['account_id'] for p,_ in self.host.executions],['acct-test'])
+        recovered=self.host.request('api/jobs')['jobs'][0]
+        self.assertEqual((recovered['source'],recovered['verdict'],recovered['protectionAction']),('recovery','no_match','recovered'))
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertEqual(self.host.updates,[])
+
+    def test_protection_expiry_no_maintenance(self):
+        self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick()
+        self.restart_lease(pausedUntil=int(time.time()*1000)+2000)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        time.sleep(2.1)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertIsNone(self.lease()['releasedAt'])
+        self.assertEqual(self.host.executions,[])
+
+    def test_protection_failure_renew_manual(self):
+        self.confirmed_config(protection={'enabled':True,'maxHours':12},failureRetries=0)
+        self.submit();self.host.tick();first=self.lease()
+        self.host.fail_model=True
+        second=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'second'})['submitted'][0]
+        self.host.tick();failed=self.lease()
+        self.assertEqual(failed['pausedUntil'],first['pausedUntil'])
+        self.assertEqual(failed['events'][-1]['action'],'failed')
+        self.assertEqual(self.host.request('api/report?id='+second)['source'],'recovery')
+        self.host.fail_model=False
+        self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'third'});self.host.tick()
+        last=self.lease();self.assertEqual(last['recheckCount'],2)
+        self.assertEqual(last['pausedUntil'],first['maxPausedUntil'])
+        self.host.request('api/protection/release',{'expected':{'acct-test':first['lastJobId']}},ok=False)
+        self.host.request('api/protection/release',{'expected':{'acct-test':last['lastJobId']}})
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertEqual(self.host.updates,[])
+
+    def test_protection_renew_and_stale_queued(self):
+        self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick();first=self.lease()
+        self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'new'});self.host.tick()
+        lease=self.lease();self.assertGreater(lease['pausedUntil'],first['pausedUntil']);self.assertEqual(lease['renewCount'],1)
+        self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'late'})
+        self.host.request('api/protection/release',{'expected':{'acct-test':lease['lastJobId']}})
+        self.host.tick();self.assertEqual(len(self.host.executions),2)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+
+    def test_protection_conflicts_and_non_degraded(self):
+        for conflict in (dict(autoDisable=True),dict(autoMoveGroup=True,targetGroupId='group-test'),dict(requestRejectedAction='disable'),dict(triggerPendingGroupId='group-test')):
+            self.host.request('api/config/preview',{'config':dict(protection={'enabled':True},**conflict)},ok=False)
+        self.config(protection={'enabled':True},failureRetries=0);self.host.fail_model=True
+        self.submit();self.host.tick();self.assertEqual(self.host.request('api/protection')['protections'],[])
+        self.assertEqual(self.schedule_decision()['decision'],'delegate');self.assertEqual(self.host.updates,[])
+
+    def test_protection_busy_recovery_does_not_lock_scheduler(self):
+        self.confirmed_config(protection={'enabled':True})
+        self.submit();self.host.tick()
+        self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'probe'})
+        callback=self.host.callback;seen=[]
+        def during_stream(method,p,body):
+            if method=='host.model.stream_read':
+                start=time.monotonic();decision=self.schedule_decision()
+                self.assertLess(time.monotonic()-start,1)
+                self.assertEqual(decision,{'decision':'delegate_filtered','exclude_account_ids':['acct-test']})
+                seen.append(True)
+            return callback(method,p,body)
+        self.host.callback=during_stream;self.host.tick()
+        self.assertEqual(seen,[True]);self.assertEqual(len(self.host.executions),2)
+        self.assertEqual(self.host.executions[-1][0]['account_id'],'acct-test')
+
+    def test_protection_batch_manual_release_and_recheck(self):
+        self.host.additional_accounts=[dict(id='acct-second',name='second',provider='openai',enabled=True,status='normal',groups=[])]
+        self.confirmed_config(protection={'enabled':True,'renew':False,'autoCheck':False,'concurrency':1})
+        ids=['acct-test','acct-second']
+        self.host.request('api/submit',{'accountIds':ids,'requestId':'batch'})
+        self.host.tick(3)
+        rows=self.host.request('api/protection')['protections']
+        self.assertEqual(len(rows),2)
+        self.assertEqual(self.schedule_decision(ids)['exclude_account_ids'],ids)
+        self.host.request('api/protection/recheck',{'accountIds':ids,'requestId':'recheck'})
+        self.host.request('api/submit',{'accountIds':ids,'requestId':'duplicate'},ok=False)
+        self.host.tick(3)
+        updated=self.host.request('api/protection')['protections']
+        self.assertEqual([r['pausedUntil'] for r in rows],[r['pausedUntil'] for r in updated])
+        self.assertTrue(all(r['recheckCount']==1 for r in updated))
+        result=self.host.request('api/protection/release',{'expected':{r['accountId']:r['lastJobId'] for r in updated}})
+        self.assertEqual(result['released'],2);self.assertEqual(self.schedule_decision(ids)['decision'],'delegate')
+
+    def test_protection_no_log_or_schedule_duplicates_and_no_host_enable(self):
+        cfg=self.confirmed_config(protection={'enabled':True})
+        self.submit();self.host.tick()
+        schedule=cfg['schedule'];schedule.update(enabled=True,scope='ids',accountIds=['acct-test'])
+        self.config(schedule=schedule)
+        self.host.state[('control','main')]['value']['nextDue']=1
+        self.restart_lease();self.error_log('blocked')
+        self.host.tick();self.assertEqual(len(self.host.executions),0)
+        self.restart_lease(nextCheckAt=1);self.host.enabled=False
+        self.host.tick();self.assertEqual(self.host.executions,[]);self.assertEqual(self.host.updates,[])
+        self.assertFalse(self.host.enabled)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+
+    def test_protection_pending_replay(self):
+        self.confirmed_config(protection={'enabled':True});job=self.submit()
+        self.host.fail_put=lambda key,val:key[0]=='jobs' and val.get('protectionAction')=='paused'
+        with self.assertRaises(AssertionError):self.host.tick()
+        self.host.fail_put=None;self.restart_lease();self.host.tick()
+        self.assertEqual(self.lease()['renewCount'],0);self.assertEqual(self.host.executions,[])
+        self.assertEqual(self.host.request('api/report?id='+job)['protectionAction'],'paused')
 
     def test_defaults_and_saved_v13_config_survive_upgrade(self):
         fresh=self.host.request('api/bootstrap')['config']

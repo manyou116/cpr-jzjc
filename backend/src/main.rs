@@ -6,6 +6,7 @@ mod lmfpd;
 mod management;
 mod manager;
 mod progress;
+mod protection;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -40,8 +41,10 @@ fn cancel_source(body: &Value) -> Result<Option<&str>, PluginFault> {
     match body.get("source").filter(|value| !value.is_null()) {
         None => Ok(None),
         Some(value) => match value.as_str() {
-            Some(source @ ("manual" | "schedule" | "error_code")) => Ok(Some(source)),
-            _ => Err(host::fault("检测来源必须为 manual、schedule 或 error_code")),
+            Some(source @ ("manual" | "schedule" | "error_code" | "recovery")) => Ok(Some(source)),
+            _ => Err(host::fault(
+                "检测来源必须为 manual、schedule、error_code 或 recovery",
+            )),
         },
     }
 }
@@ -50,6 +53,10 @@ fn registration() -> ManagementRegistration {
     let routes = [
         ("GET", "api/bootstrap"),
         ("GET", "api/accounts"),
+        ("GET", "api/protection"),
+        ("GET", "api/protection/status"),
+        ("POST", "api/protection/release"),
+        ("POST", "api/protection/recheck"),
         ("GET", "api/models"),
         ("GET", "api/jobs"),
         ("GET", "api/progress"),
@@ -121,6 +128,21 @@ async fn handle(
         ("GET", "api/bootstrap") => Ok(
             json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
         ),
+        ("GET", "api/protection") => Ok(m.protection.list()),
+        ("POST", "api/protection/release") => {
+            let expected = serde_json::from_value(body["expected"].clone())
+                .map_err(|_| host::fault("缺少保护版本"))?;
+            let count = m.protection.release(h, expected).await?;
+            Ok(json!({"released":count}))
+        }
+        ("POST", "api/protection/recheck") => {
+            let ids = serde_json::from_value(body["accountIds"].clone())
+                .map_err(|_| host::fault("账户列表格式错误"))?;
+            let request = body["requestId"]
+                .as_str()
+                .ok_or_else(|| host::fault("缺少提交ID"))?;
+            Ok(json!({"submitted":m.submit(h,ids,request,"recovery").await?}))
+        }
         ("GET", "api/accounts") => {
             let offset = query("offset").parse::<usize>().unwrap_or(0);
             let rows = host::accounts(h).await?;
@@ -346,11 +368,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
     let management_reload = manager.reload_flag();
+    let scheduler = manager.protection.filter.clone();
+    let monitor = scheduler.clone();
     let manager = Arc::new(Mutex::new(manager));
     let background = manager.clone();
     let shutdown = manager.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
+        .on(methods::SCHEDULE_ACCOUNT, move |call| {
+            let result = scheduler.decide(&call.request);
+            async move { Ok(TypedReply::new(result)) }
+        })?
         .management(registration(), move |call| {
+            let monitor = monitor.clone();
             let manager = manager.clone();
             let progress = progress.clone();
             let reload_signal = management_reload.clone();
@@ -366,6 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let cached =
                     if call.request.method == "GET" {
                         match call.request.path.as_str() {
+                            "api/protection/status" => Some(monitor.status()),
                             "api/progress" => progress
                                 .read(Some(query("since").as_str()), true)
                                 .map(|mut value| {

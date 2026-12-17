@@ -39,8 +39,8 @@ fn page(mut value: Value, query: &str) -> Result<(u16, Value), PluginFault> {
     {
         return Ok(error(409, "pagination_changed", "数据已更新，请重新读取"));
     }
-    // 这三类列表可能随账户数、保留历史或模型目录增长；报告本身受单条状态上限约束。
-    let field = ["jobs", "accounts", "models"]
+    // 这些列表可能随账户数、保留历史或模型目录增长；报告本身受单条状态上限约束。
+    let field = ["jobs", "accounts", "models", "protections"]
         .into_iter()
         .find(|field| value[*field].is_array());
     let Some(field) = field else {

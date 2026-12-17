@@ -7,12 +7,12 @@ import { createTheme, createThemeVars } from '../frontend/node_modules/@codex-pr
 const root=resolve(import.meta.dirname,'..')
 // UI_DIST / UI_SHOTS let parallel builds run side by side without sharing frontend/dist.
 const dist=resolve(root,process.env.UI_DIST||'frontend/dist'),shots=resolve(root,process.env.UI_SHOTS||'.cache')
-const fixture=JSON.parse(await readFile(resolve(root,'.cache/ui-fixture.json'),'utf8'))
+const fixture=JSON.parse(await readFile(resolve(root,process.env.UI_FIXTURE||'.cache/ui-fixture.json'),'utf8'))
 // Expected top candidate comes from the fixture: it is whatever lm-detector scored for the mock reply.
 const topScore=fixture.report.rounds[0].score,topModel=topScore.prediction.replace(/[.]/g,'\\.'),topPercent=`${(topScore.probability*100).toFixed(1)}%`.replace('.','\\.')
 fixture.bootstrap.groups.push({id:'group-normal',name:'正常组'})
 fixture.themes=Object.fromEntries(['light','dark'].map(name=>[name,createThemeVars(createTheme({scheme:name}).tokens)]))
-const browser=await chromium.launch({headless:true,args:['--no-sandbox']})
+const browser=await chromium.launch({headless:true,executablePath:process.env.UI_BROWSER,args:['--no-sandbox']})
 try {
   const page=await browser.newPage({viewport:{width:1440,height:1050}})
   const errors=[];page.on('pageerror',e=>errors.push(e.message))
@@ -27,6 +27,14 @@ try {
       window.__calls.push(input)
       const b=f.bootstrap;let result={ok:true}
       if(input.path==='api/bootstrap')result=b
+      else if(input.path==='api/protection/status')result={ready:true,serverTime:Date.now(),lastCall:Date.now(),filtered:18,revision:f.revision}
+      else if(input.path==='api/protection')result={protections:f.leases||[],error:null}
+      else if(input.path==='api/protection/release'){
+        const ids=Object.keys(JSON.parse(input.body).expected)
+        for(const r of f.leases)if(ids.includes(r.accountId)){r.releasedAt=Date.now();r.events.push({at:r.releasedAt,action:'manual'})}
+        f.revision++;result={released:ids.length}
+      }
+      else if(input.path==='api/protection/recheck')result={submitted:['mock-recheck']}
       else if(input.path==='api/accounts'){
         const offset=Number(new URLSearchParams(input.query).get('pageOffset')||0),end=Math.min(offset+13,f.accounts.length)
         result={accounts:f.accounts.slice(offset,end),nextOffset:null,pagination:{field:'accounts',snapshot:'ui-accounts',nextOffset:end<f.accounts.length?end:null}}
@@ -684,6 +692,36 @@ try {
   await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:false});document.dispatchEvent(new Event('visibilitychange'))})
   await page.waitForFunction(count=>window.__calls.filter(c=>c.path==='api/progress').length>count,paused,{timeout:1500})
   const paths=await page.evaluate(()=>window.__calls.map(c=>c.path))
+  // Protection deliberately added only at the end to preserve legacy default coverage.
+  await page.goto('http://plugin.test/')
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await page.getByRole('button',{name:'降智处理',exact:true}).click()
+  await page.getByLabel('确认降智后临时暂停调度',{exact:true}).locator('..').click()
+  await page.getByRole('spinbutton',{name:'单次暂停（小时）'}).fill('8')
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.protection.hours===8)
+  await page.evaluate(()=>{
+    const f=window.__fixture,t=Date.now()
+    f.leases=['acct-test','acct-2'].map((accountId,i)=>({accountId,firstPausedAt:t-60000,pausedUntil:t+3600000,maxPausedUntil:t+7200000,nextCheckAt:t+1500000,recheckCount:0,renewCount:0,source:'manual',lastJobId:'fixture-'+i,releasedAt:null,events:[{at:t-60000,action:'paused'}]}))
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.getByRole('button',{name:'账户检测',exact:true}).click()
+  await page.getByRole('button',{name:'暂停调度 2',exact:true}).click()
+  assert.equal(await page.locator('tbody .guard-badge').count(),2)
+  await page.screenshot({path:resolve(shots,'protected-accounts.png'),animations:'disabled'})
+  await page.locator('tbody .guard-badge').first().click()
+  await page.getByRole('dialog',{name:'调度保护详情'}).waitFor()
+  await page.getByRole('dialog',{name:'调度保护详情'}).getByText('首次暂停',{exact:true}).waitFor()
+  await page.evaluate(async()=>{await Promise.all(document.getAnimations().filter(a=>a.effect?.getComputedTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{})))})
+  await page.screenshot({path:resolve(shots,'protection.png'),animations:'disabled'})
+  await page.getByRole('dialog',{name:'调度保护详情'}).getByText('立即复检',{exact:true}).click()
+  await page.getByRole('button',{name:'加入检测队列',exact:true}).click()
+  await page.waitForFunction(()=>window.__calls.some(c=>c.path==='api/protection/recheck'))
+  await page.getByLabel('选择当前页',{exact:true}).locator('..').click()
+  await page.getByRole('button',{name:'解除暂停（2）'}).click()
+  await page.getByRole('button',{name:'确认解除',exact:true}).click()
+  await page.getByRole('button',{name:'暂停调度 0',exact:true}).waitFor()
+  assert.deepEqual(await page.evaluate(()=>JSON.parse(window.__calls.find(c=>c.path==='api/protection/release').body).expected),{'acct-test':'fixture-0','acct-2':'fixture-1'})
   // Reproduce RS isolation: opaque origin, scripts allowed, downloads forbidden.
   await page.goto('http://plugin.test/host.html')
   const frame=page.frameLocator('iframe')
@@ -700,5 +738,5 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['temporary protection settings, filtered accounts, recheck and batch release','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
 } finally {await browser.close()}

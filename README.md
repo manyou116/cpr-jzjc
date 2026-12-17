@@ -7,6 +7,8 @@
 
 # CPR 账号降智检测
 
+**二开 2.1.26** 基于上游 2.1.19，新增[限时降智保护与恢复复检](docs/usage.md#确认后处理)。本地安装包见 `dist/`，上游 Release 链接不包含本次改动。
+
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CPR 3.66.0 RC / 正式版](https://img.shields.io/badge/CPR-3.66.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.66.0-rc.1)
@@ -48,7 +50,7 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.19** |
+| 插件版本 | **2.1.26（二开）** |
 | CPR 宿主 | **3.66.0-rc.N 和 3.66.0 正式版**，使用 3.66.0-rc.1 SDK 构建 |
 | 平台 | **Linux x86_64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
@@ -58,12 +60,12 @@
 
 ### 首次安装
 
-1. 从 [Releases](https://github.com/Victor-Tau/cpr-jzjc/releases/latest) 下载 `personal.modeltrace-health-2.1.19-x86_64-unknown-linux-gnu.tar.gz`，可同时下载 `.sha256` 校验文件。
+1. 使用本次构建的 `personal.modeltrace-health-2.1.26-x86_64-unknown-linux-gnu.tar.gz`，可用同名 `.sha256` 文件校验。
 2. 在 CPR 中打开「插件管理 → 安装插件 → 上传包」，上传下载的安装包并启用。
 3. 打开「账号降智检测 → 参数配置」，选择已有计量 Key，确认请求模型及判定规则，点击「保存全部参数」。
 4. 回到「账户检测」，先选择一个账户执行检测，在报告中查看结果，再按需启用批量检测或定时检查。
 
-下载的是 Release 附件中的插件安装包；GitHub 自动生成的 `Source code` 归档用于源码开发。
+在高级设置中核对调度范围及失败策略。调度绑定不可重叠；新增调度能力可能默认全局绑定并在回调失败时拒绝请求。业务优先时建议只绑定目标 OpenAI 范围并选择委托。
 
 本次仅提供 Linux x86_64 安装包。ARM64 宿主可继续使用 [v2.1.18](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.18)。
 
@@ -72,6 +74,8 @@
 评分在插件进程内完成：参考库首次使用时解码约 30 ms，之后每轮评分为毫秒级，不再解压运行时、不再启动子进程。
 
 ### 更新现有实例
+
+2.1.26 请上传安装包并切换现有实例；配置默认不开启临时暂停。检查高级设置后，在插件「参数配置 → 降智处理」开启。升级前建议先导出配置，旧版不识别新增保护状态。
 
 [2.1.19](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.19) 支持日志触发检测未降智后自动移回正常分组（默认关闭）。账户列表支持表头排序和订阅配色，参数配置改为单卡片切换。详见[发行说明](docs/releases/v2.1.19.md)。
 

@@ -1,4 +1,4 @@
-import type { Account, Banks, Config, ErrorTrigger, Group, Job, Report } from './types'
+import type { Account, Banks, Config, ErrorTrigger, Group, Job, Report, Protection, FilterStatus } from './types'
 
 export async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const host = window.codexProxyPlugin
@@ -22,7 +22,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
         if (merged) throw new Error('插件分页响应无效')
         return value as T
       }
-      if (method !== 'GET' || !['jobs', 'accounts', 'models'].includes(page.field) || !Array.isArray(value[page.field]) || typeof page.snapshot !== 'string') throw new Error('插件分页响应无效')
+      if (method !== 'GET' || !['jobs', 'accounts', 'models', 'protections'].includes(page.field) || !Array.isArray(value[page.field]) || typeof page.snapshot !== 'string') throw new Error('插件分页响应无效')
       if (!merged) {
         merged = value; snapshot = page.snapshot; field = page.field
       } else {
@@ -61,8 +61,12 @@ export const api = {
   save: (config: Config, revision: number) => request<{ revision: number; config: Config }>('POST', 'api/config', { config, revision }),
   previewConfig: (config: unknown) => request<{ config: Config }>('POST', 'api/config/preview', { config }),
   submit: (accountIds: string[], requestId: string) => request('POST', 'api/submit', { accountIds, requestId }),
+  protections: () => request<{protections: Protection[], error: string | null}>('GET', 'api/protection'),
+  filterStatus: () => request<FilterStatus>('GET', 'api/protection/status'),
+  release: (expected: Record<string, string>) => request<{released: number}>('POST','api/protection/release',{expected}),
+  recheck: (accountIds: string[], requestId: string) => request('POST','api/protection/recheck',{accountIds,requestId}),
   dispatch: () => request<{ ok: boolean }>('POST', 'api/dispatch', {}),
-  cancel: (id?: string, source?: 'manual' | 'schedule' | 'error_code') => request('POST', 'api/cancel', { id, source }),
+  cancel: (id?: string, source?: 'manual' | 'schedule' | 'error_code' | 'recovery') => request('POST', 'api/cancel', { id, source }),
   delete: (id: string) => request('POST', 'api/delete', { id }),
   deleteMany: (ids: string[]) => request<{ deleted: number; skipped: number }>('POST', 'api/delete', { ids }),
   retryDisable: (id: string) => request('POST', 'api/retry-disable', { id }),

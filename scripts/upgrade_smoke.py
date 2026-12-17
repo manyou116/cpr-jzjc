@@ -37,7 +37,10 @@ def main():
             with tarfile.open(package) as archive:
                 archive.extractall(root, filter="data")
         manifests = [json.loads((root / "plugin.json").read_text()) for root in roots]
-        assert manifests[0]["state"] == manifests[1]["state"]
+        # New, independent namespaces may be added; all old contracts must survive.
+        current_state={item['namespace']:item for item in manifests[1]['state']}
+        for previous in manifests[0]['state']:
+            assert current_state[previous['namespace']]==previous
         old = Host(binary=roots[0] / "bin/modeltrace-health", protocol_version=manifests[0]["package"]["protocolVersion"])
         try:
             bootstrap = old.request("api/bootstrap")
