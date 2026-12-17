@@ -151,61 +151,60 @@ pub async fn admin(
     }
     Ok(v["data"].clone())
 }
-pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
+pub async fn account_page(
+    host: &HostClient,
+    page: usize,
+) -> Result<(Vec<Account>, bool), PluginFault> {
     let mut result = vec![];
     let mut seen = BTreeSet::new();
-    for page in 1..=1000 {
-        let data = admin(
-            host,
-            "GET",
-            &format!("/api/admin/accounts?page={page}&pageSize=100"),
-            None,
-        )
-        .await?;
-        let items = data["items"]
-            .as_array()
-            .ok_or_else(|| fault("账户列表缺少items"))?;
-        for a in items {
-            let id = a["id"]
-                .as_str()
-                .ok_or_else(|| fault("账户ID无效"))?
-                .to_string();
-            if !seen.insert(id.clone()) {
-                return Err(fault("宿主账户分页重复"));
-            }
-            result.push(Account {
-                id,
-                name: a["name"].as_str().unwrap_or_default().into(),
-                email: a["email"].as_str().map(str::to_string),
-                provider: a["provider"].as_str().unwrap_or_default().into(),
-                enabled: a["enabled"].as_bool().unwrap_or(false),
-                status: a["status"].as_str().unwrap_or("unknown").into(),
-                plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
-                groups: a["groups"]
-                    .as_array()
-                    .map(|g| {
-                        g.iter()
-                            .filter_map(|g| {
-                                Some(Group {
-                                    id: g["id"].as_str()?.into(),
-                                    name: g["name"].as_str()?.into(),
-                                })
+
+    let data = admin(
+        host,
+        "GET",
+        &format!("/api/admin/accounts?page={page}&pageSize=100"),
+        None,
+    )
+    .await?;
+    let items = data["items"]
+        .as_array()
+        .ok_or_else(|| fault("账户列表缺少items"))?;
+    for a in items {
+        let id = a["id"]
+            .as_str()
+            .ok_or_else(|| fault("账户ID无效"))?
+            .to_string();
+        if !seen.insert(id.clone()) {
+            return Err(fault("宿主账户分页重复"));
+        }
+        result.push(Account {
+            id,
+            name: a["name"].as_str().unwrap_or_default().into(),
+            email: a["email"].as_str().map(str::to_string),
+            provider: a["provider"].as_str().unwrap_or_default().into(),
+            enabled: a["enabled"].as_bool().unwrap_or(false),
+            status: a["status"].as_str().unwrap_or("unknown").into(),
+            plan_type: a["planType"].as_str().map(|s| s.trim().to_lowercase()),
+            groups: a["groups"]
+                .as_array()
+                .map(|g| {
+                    g.iter()
+                        .filter_map(|g| {
+                            Some(Group {
+                                id: g["id"].as_str()?.into(),
+                                name: g["name"].as_str()?.into(),
                             })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                supported: a["provider"] == "openai",
-            });
-        }
-        if items.len() < 100
-            || data["total"]
-                .as_u64()
-                .is_some_and(|total| result.len() as u64 >= total)
-        {
-            return Ok(result);
-        }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            supported: a["provider"] == "openai",
+        });
     }
-    Err(fault("账户数量超过100000"))
+    let last = items.len() < 100
+        || data["total"]
+            .as_u64()
+            .is_some_and(|total| (page * 100) as u64 >= total);
+    Ok((result, last))
 }
 
 /// One failed upstream attempt or request read from the CPR error log.

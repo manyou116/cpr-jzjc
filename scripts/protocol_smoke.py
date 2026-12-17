@@ -65,7 +65,8 @@ class Host:
     def __init__(self, binary=BINARY, state=None, protocol_version=7):
         self.protocol_version=protocol_version
         self.send_lock=threading.Lock();self.timers=[]
-        self.scheduling=[];self.pending_callbacks={};self.schedule_epochs={};self.suspended=set()
+        self.account_pages=[];self.reads=[];self.writes=[]
+        self.replies={};self.scheduling=[];self.pending_callbacks={};self.schedule_epochs={};self.suspended=set()
         self.state={} if state is None else state
         self.enabled=True;self.streams={};self.executions=[];self.closes=0;self.fail_model=False;self.fail_download=False
         self.identity="original";self.model_like=True;self.bank=(LMFPD/"bundle.json").read_bytes();self.detector=(LMFPD/"shared_detector.bin").read_bytes()
@@ -141,7 +142,7 @@ class Host:
 
     def finish_call(self,i,method):
         while True:
-            meta,data,body=self.receive()
+            meta,data,body=self.replies.pop(i) if i in self.replies else self.receive()
             if meta['type']=='callback':
                 is_stream=meta['method']=='host.model.stream_read'
                 persistent_delay=self.model_response_delay if is_stream else 0
@@ -163,6 +164,9 @@ class Host:
                     assert data['content_type']=='application/json', data
                     assert len(body)<=1024*1024, f'CPR rejects management body: {len(body)} bytes > 1 MiB'
                 return data,body
+            elif meta['type'] in ('result','error') and meta.get('id') not in self.replies:
+                # Independent account reads can finish after a concurrent tick.
+                self.replies[meta['id']]=(meta,data,body)
             else:raise AssertionError(meta)
 
     def request(self,path,body=None,ok=True):
@@ -192,9 +196,10 @@ class Host:
         s='stream-'+str(len(self.streams));self.streams[s]=[body];return s
 
     def callback(self,method,p,body):
-        if method=='host.state.get':return {'record':copy.deepcopy(self.state.get((p['namespace'],p['key'])))},b''
+        if method=='host.state.get':self.reads.append((p['namespace'],p['key']));return {'record':copy.deepcopy(self.state.get((p['namespace'],p['key'])))},b''
         if method=='host.state.put':
             key=(p['namespace'],p['key']);previous=self.state.get(key)
+            self.writes.append(key)
             if self.fail_put and self.fail_put(key,p['value']):raise SimulatedFault('state unavailable')
             assert p['expected_version']==(None if previous is None else previous['version']), 'CAS mismatch'
             version=1 if previous is None else previous['version']+1
@@ -247,6 +252,10 @@ class Host:
             elif uri.startswith('/api/admin/accounts?'):
                 data={'items':[{'id':'acct-test','name':'test-account','email':'user@example.com','provider':'openai','enabled':self.enabled,'status':'normal','planType':'plus','groups':[{'id':i,'name':i} for i in self.memberships]}],'total':1}
                 data['items'].extend(self.additional_accounts);data['total']=len(data['items'])
+                from urllib.parse import urlparse, parse_qs
+                q=parse_qs(urlparse(uri).query);page=int(q['page'][0]);size=int(q['pageSize'][0])
+                self.account_pages.append(page)
+                data['items']=data['items'][(page-1)*size:page*size]
             else:raise AssertionError(uri)
             return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
         if method=='host.http.body_read':
@@ -336,6 +345,97 @@ class Integration(unittest.TestCase):
             if ns=='protection' and 'acct-test' in r['value']:r['value']['acct-test'].update(updates)
         self.host=Host(state=state);self.addCleanup(self.host.close)
         self.host.request('api/bootstrap')
+
+    def pool(self,count):
+        self.host.additional_accounts=[dict(id=f'acct-{n}',name=f'Account {n}',provider='openai',enabled=True,
+            status='normal',planType='plus',groups=[]) for n in range(1,count)]
+        return ['acct-test',*[row['id'] for row in self.host.additional_accounts]]
+
+    def test_perf_pagination_and_freshness(self):
+        expected=self.pool(2000);got=[];offset=0
+        while offset is not None:
+            data=self.host.request('api/accounts?offset='+str(offset))
+            got.extend(row['id'] for row in data['accounts']);offset=data['nextOffset']
+        self.assertEqual(got,expected);self.assertEqual(self.host.account_pages,list(range(1,21)))
+        self.host.enabled=False
+        self.assertFalse(self.host.request('api/accounts')['accounts'][0]['enabled'])
+
+    def test_perf_multi_log_keeps_metadata(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100, failureRetries=0)
+        ids=self.pool(1000)[:25];self.host.fail_model=True
+        for account in ids:self.error_log('log-'+account,account=account)
+        self.host.tick(budget_ms=100000)
+        self.assertEqual(self.host.account_pages,list(range(1,11)))
+        rows=self.host.request('api/jobs')['jobs'];self.assertEqual(len(rows),25)
+        for j in rows:
+            r=self.host.request('api/report?id='+j['id'])
+            self.assertEqual(r['trigger']['requestId'],'log-'+j['accountId'])
+            self.assertEqual(r['source'],'error_code')
+
+    def test_perf_batch_interrupt_and_replay(self):
+        self.config();ids=self.pool(55);body=dict(requestId='batch-replay',accountIds=ids)
+        self.host.writes.clear()
+        self.host.fail_put=lambda k,v:k[0]=='jobs' and v['accountId']=='acct-52'
+        self.host.request('api/submit',body,ok=False)
+        self.assertEqual(len(self.host.state['control','main']['value']['inserting']),5)
+        self.assertFalse(self.host.executions)
+        self.restart_lease();self.pool(55)
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual([j['accountId'] for j in jobs],ids[::-1]);self.assertTrue(all(j['status']=='queued' for j in jobs))
+        replay=self.host.request('api/submit',body)['submitted']
+        self.assertEqual(replay,[j['id'] for j in reversed(jobs)])
+        self.assertFalse(self.host.executions)
+
+    def test_perf_delta_order_compatibility_and_batch_writes(self):
+        self.config(triggerErrorCodes=[]);ids=self.pool(200)
+        start=self.host.request('api/progress')['revision'];self.host.writes.clear()
+        submitted=self.host.request('api/submit',dict(accountIds=ids,requestId='multi'))['submitted']
+        self.assertLessEqual(self.host.writes.count(('control','main')),10)
+        first=self.host.request('api/progress?delta=1&since='+start)
+        self.assertTrue(first['delta']);self.assertEqual([j['id'] for j in first['jobs']],submitted[::-1]);self.assertEqual([j['position'] for j in first['jobs']],list(range(200)))
+        self.host.request('api/cancel',dict(id=submitted[33]))
+        since=first['revision'];delta=self.host.request('api/progress?delta=1&since='+since)
+        self.assertEqual([(j['id'],j['position']) for j in delta['jobs']],[(submitted[33],166)])
+        self.assertEqual(len(self.host.request('api/progress?since='+since)['jobs']),200)
+        self.host.request('api/delete',dict(id=submitted[33]))
+        removed=self.host.request('api/progress?delta=1&since='+delta['revision'])
+        self.assertEqual(removed['removedJobIds'],[submitted[33]]);self.assertEqual(removed['jobs'],[])
+        full=self.host.request('api/progress?delta=1&since=expired:1');self.assertNotIn('delta',full);self.assertEqual(len(full['jobs']),199)
+
+    def test_perf_archived_reports_and_idle(self):
+        self.config(triggerErrorCodes=[],lowConfidencePercent=0,degradedPercent=100,autoCheckUpdates=False)
+        identity=self.submit();self.host.tick();original=self.host.request('api/report?id='+identity)
+        self.restart_lease();self.assertNotIn(('jobs',identity),self.host.reads)
+        self.assertEqual(self.host.request('api/report?id='+identity),original)
+        self.assertIn(('jobs',identity),self.host.reads)
+        rev=self.host.request('api/progress')['revision'];self.host.writes.clear();self.host.tick()
+        self.assertFalse(self.host.writes);self.assertFalse(self.host.request('api/progress?since='+rev)['changed'])
+        for (ns,_),record in self.host.state.items():
+            if ns=='summaries':record['value']={'corrupt':True}
+        self.restart_lease();self.assertIn(('jobs',identity),self.host.reads)
+        self.assertEqual(self.host.request('api/report?id='+identity),original)
+
+    def test_perf_model_wait_allows_changes_and_index_shift(self):
+        self.config(lowConfidencePercent=0,degradedPercent=100,triggerErrorCodes=[])
+        self.pool(2);prior=self.submit();self.host.request('api/cancel',{'id':prior})
+        current=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='live'))['submitted'][0]
+        running=self.host.start_call('plugin.reconcile',stage='maintenance',timeout_ms=90000)
+        while True:
+            meta,data,body=self.host.receive();self.assertEqual(meta['type'],'callback')
+            result,out=self.host.callback(meta['method'],data,body)
+            if meta['method']=='host.model.stream_read':break
+            self.host.send({'type':'result','id':meta['id']},result,out)
+        # Hold the stream response until all management operations have returned.
+        self.host.request('api/protection');self.host.request('api/accounts')
+        self.host.request('api/delete',{'id':prior})
+        new=self.host.request('api/submit',dict(accountIds=['acct-1'],requestId='parallel'))['submitted'][0]
+        self.host.request('api/cancel',{'id':new})
+        self.host.request('api/dispatch',{})
+        self.host.send({'type':'result','id':meta['id']},result,out)
+        self.host.finish_call(running,'plugin.reconcile')
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.request('api/report?id='+current)['status'],'completed')
+        self.assertEqual(self.host.request('api/report?id='+new)['status'],'cancelled')
 
     def test_protection_scheduler_and_recovery(self):
         self.confirmed_config(protection={'enabled':True})

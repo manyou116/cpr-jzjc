@@ -74,27 +74,55 @@ impl Settings {
 /// before even iterating candidates. No manager/IO on the scheduling path.
 #[derive(Default)]
 pub struct Filter {
+    view: RwLock<Option<(Records, Option<String>)>>,
     snapshot: RwLock<Option<Arc<HashMap<String, u64>>>>,
     last_call: AtomicU64,
     filtered: AtomicU64,
     revision: AtomicU64,
 }
 impl Filter {
-    fn publish(&self, records: &BTreeMap<String, Lease>) {
+    fn update_view(&self, records: &Records, error: &Option<String>) {
+        *self.view.write().unwrap_or_else(|e| e.into_inner()) =
+            Some((records.clone(), error.clone()));
+    }
+    pub fn list(&self, brief: bool, detail: &str) -> Option<Value> {
+        let (records, error) = self
+            .view
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        Some(records.list(brief, detail, error.as_deref()))
+    }
+    fn publish(&self, records: &Records) {
         let t = now();
-        let snapshot = Arc::new(
-            records
-                .iter()
-                .filter(|(_, r)| r.active(t))
-                .map(|(id, r)| (id.clone(), r.paused_until))
-                .collect(),
-        );
+        let next = records
+            .iter()
+            .filter(|(_, r)| r.active(t))
+            .map(|(id, r)| (id.clone(), r.paused_until))
+            .collect();
         let old = self
             .snapshot
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(snapshot);
+            .replace(Arc::new(next));
         drop(old);
+        self.changed();
+    }
+    // Apply only the touched IDs. A concurrent reader retains its immutable
+    // snapshot; otherwise make_mut can update the existing table in place.
+    fn patch(&self, changes: Vec<(String, Option<u64>)>) {
+        let mut lock = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(snapshot) = lock.as_mut() {
+            let map = Arc::make_mut(snapshot);
+            for (id, until) in changes {
+                if let Some(until) = until {
+                    map.insert(id, until);
+                } else {
+                    map.remove(&id);
+                }
+            }
+        }
+        drop(lock);
         self.changed();
     }
     pub fn changed(&self) {
@@ -240,12 +268,43 @@ impl Lease {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Records([Arc<BTreeMap<String, Lease>>; SHARDS]);
+impl Records {
+    fn list(&self, brief: bool, detail: &str, error: Option<&str>) -> Value {
+        let row = |(id, r): (&str, &Lease)| {
+            if brief {
+                return json!({"accountId":id,"pausedUntil":r.paused_until,"releasedAt":r.released_at,"lastJobId":r.last_job_id,"events":r.events.last().into_iter().collect::<Vec<_>>()});
+            }
+            let mut value = serde_json::to_value(r).unwrap();
+            value.as_object_mut().unwrap().remove("identityHash");
+            value["accountId"] = json!(id);
+            value
+        };
+        let rows: Vec<Value> = if detail.is_empty() {
+            self.iter().map(|(id, r)| row((id, r))).collect()
+        } else {
+            self.get(detail)
+                .map(|r| row((detail, r)))
+                .into_iter()
+                .collect()
+        };
+        json!({"protections":rows,"error":error})
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Lease> {
+        self.0[bucket(id)].get(id)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Lease)> {
+        self.0.iter().flat_map(|shard| shard.iter())
+    }
+}
 /// Fixed shard keys avoid a second index write, keeping each account's
 /// deadline, generation (last job ID) and audit tail in one CAS record.
 #[derive(Default)]
 pub struct Protection {
     pub filter: Arc<Filter>,
-    pub records: BTreeMap<String, Lease>,
+    pub records: Records,
     versions: [Option<u64>; SHARDS],
     pub error: Option<String>,
 }
@@ -259,22 +318,15 @@ impl Protection {
     pub fn active(&self, id: &str) -> Option<&Lease> {
         self.records.get(id).filter(|r| r.active(now()))
     }
-    pub fn list(&self) -> Value {
-        let rows: Vec<_> = self
-            .records
-            .iter()
-            .map(|(id, r)| {
-                let mut row = serde_json::to_value(r).unwrap();
-                let obj = row.as_object_mut().unwrap();
-                obj.remove("identityHash");
-                obj.insert("accountId".into(), json!(id));
-                row
-            })
-            .collect();
-        json!({"protections":rows,"error":self.error})
+    pub fn set_error(&mut self, error: Option<String>) {
+        if self.error != error {
+            self.error = error;
+            self.filter.update_view(&self.records, &self.error);
+            self.filter.changed();
+        }
     }
     pub async fn load(&mut self, h: &HostClient) -> Result<(), PluginFault> {
-        let mut data = BTreeMap::new();
+        let mut data = Records::default();
         let mut versions = [None; SHARDS];
         for (n, version) in versions.iter_mut().enumerate() {
             if let Some(r) = host::state_get(h, "protection", &key(n)).await? {
@@ -283,12 +335,13 @@ impl Protection {
                 if page.keys().any(|id| bucket(id) != n) {
                     return Err(fault("保护记录分片异常"));
                 }
-                data.extend(page);
+                data.0[n] = Arc::new(page);
                 *version = Some(r.version);
             }
         }
         self.records = data;
         self.versions = versions;
+        self.filter.update_view(&self.records, &self.error);
         self.filter.publish(&self.records);
         Ok(())
     }
@@ -298,21 +351,35 @@ impl Protection {
         n: usize,
         updates: Vec<(String, Lease)>,
     ) -> Result<(), PluginFault> {
-        let mut page: BTreeMap<_, _> = self
-            .records
+        let changes = self.commit_page(h, n, updates).await?;
+        self.filter.update_view(&self.records, &self.error);
+        self.filter.patch(changes);
+        Ok(())
+    }
+    async fn commit_page(
+        &mut self,
+        h: &HostClient,
+        n: usize,
+        updates: Vec<(String, Lease)>,
+    ) -> Result<Vec<(String, Option<u64>)>, PluginFault> {
+        let mut page = (*self.records.0[n]).clone();
+        let t = now();
+        let mut changes: Vec<_> = updates
             .iter()
-            .filter(|(id, _)| bucket(id) == n)
-            .map(|(id, r)| (id.clone(), r.clone()))
+            .map(|(id, r)| (id.clone(), r.active(t).then_some(r.paused_until)))
             .collect();
         page.extend(updates);
-        let t = now();
-        page.retain(|_, r| t.saturating_sub(r.ended_at()) < HISTORY_MS);
+        page.retain(|id, r| {
+            let keep = t.saturating_sub(r.ended_at()) < HISTORY_MS;
+            if !keep {
+                changes.push((id.clone(), None));
+            }
+            keep
+        });
         let version = host::state_put(h, "protection", &key(n), &page, self.versions[n]).await?;
         self.versions[n] = Some(version);
-        self.records.retain(|id, _| bucket(id) != n);
-        self.records.extend(page);
-        self.filter.publish(&self.records);
-        Ok(())
+        self.records.0[n] = Arc::new(page);
+        Ok(changes)
     }
     pub async fn release(
         &mut self,
@@ -335,19 +402,27 @@ impl Protection {
             r.event(t, "manual");
             pages.entry(bucket(&id)).or_default().push((id, r));
         }
+        // One publication for the batch, including the successful prefix if a
+        // later CAS fails or the RPC future is cancelled mid-batch.
+        let mut batch = Publication {
+            store: self,
+            changes: Vec::new(),
+        };
         for (n, updates) in pages {
-            self.commit(h, n, updates).await?;
+            let changes = batch.store.commit_page(h, n, updates).await?;
+            batch.changes.extend(changes);
         }
         Ok(count)
     }
     pub async fn gc(&mut self, h: &HostClient) -> Result<(), PluginFault> {
         let t = now();
-        if let Some((id, _)) = self
-            .records
-            .iter()
-            .find(|(_, r)| t.saturating_sub(r.ended_at()) >= HISTORY_MS)
-        {
-            self.commit(h, bucket(id), vec![]).await?;
+        let stale = self.records.0.iter().position(|shard| {
+            shard
+                .values()
+                .any(|r| t.saturating_sub(r.ended_at()) >= HISTORY_MS)
+        });
+        if let Some(n) = stale {
+            self.commit(h, n, vec![]).await?;
         }
         Ok(())
     }
@@ -409,5 +484,20 @@ impl Protection {
         self.commit(h, bucket(id), vec![(id.clone(), lease)])
             .await?;
         Ok(action)
+    }
+}
+
+struct Publication<'a> {
+    store: &'a mut Protection,
+    changes: Vec<(String, Option<u64>)>,
+}
+impl Drop for Publication<'_> {
+    fn drop(&mut self) {
+        if !self.changes.is_empty() {
+            self.store
+                .filter
+                .update_view(&self.store.records, &self.store.error);
+            self.store.filter.patch(std::mem::take(&mut self.changes));
+        }
     }
 }

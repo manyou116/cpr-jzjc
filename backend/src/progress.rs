@@ -19,7 +19,11 @@ struct Snapshot {
     ready: bool,
     epoch: String,
     revision: u64,
-    jobs: Vec<Value>,
+    jobs: BTreeMap<String, Value>,
+    order: Vec<String>,
+    changed: BTreeMap<String, u64>,
+    removed: std::collections::VecDeque<(u64, String)>,
+    floor: u64,
     reports: BTreeMap<String, Value>,
     phases: BTreeMap<String, Value>,
     banks: Value,
@@ -41,40 +45,75 @@ impl Progress {
         }
     }
 
-    pub fn publish(
-        &self,
-        jobs: Vec<Value>,
-        banks: Value,
-        next_due: Option<u64>,
-        schedule_error: Option<String>,
-        reports: impl Iterator<Item = (String, Value)>,
-    ) {
+    pub fn reset(&self, rows: Vec<Value>, reports: impl Iterator<Item = (String, Value)>) {
         let mut s = self.state.write().unwrap();
-        s.jobs = jobs;
-        s.banks = banks;
-        s.next_due = next_due;
-        s.schedule_error = schedule_error;
-        let ids: BTreeSet<_> = s
-            .jobs
+        s.epoch = uuid::Uuid::new_v4().to_string();
+        s.revision = 1;
+        s.floor = 1;
+        s.order = rows
             .iter()
-            .filter_map(|j| j["id"].as_str().map(str::to_owned))
+            .rev()
+            .map(|v| v["id"].as_str().unwrap().to_owned())
             .collect();
-        s.reports.retain(|id, _| ids.contains(id));
-        s.phases.retain(|id, _| ids.contains(id));
-        for (id, mut report) in reports {
-            report.as_object_mut().unwrap().remove("samples");
-            report.as_object_mut().unwrap().remove("challenges");
-            report.as_object_mut().unwrap().remove("pendingOutcome");
-            if !["queued", "running"].contains(&report["status"].as_str().unwrap_or("")) {
-                s.phases.remove(&id);
-                self.cancelled.lock().unwrap().remove(&id);
-            }
-            s.reports.insert(id, report);
-        }
+        s.jobs = rows
+            .into_iter()
+            .map(|v| (v["id"].as_str().unwrap().to_owned(), v))
+            .collect();
+        s.reports = reports.collect();
+        s.phases.clear();
+        s.changed.clear();
+        s.removed.clear();
         s.ready = true;
-        s.revision += 1;
+        self.cancelled
+            .lock()
+            .unwrap()
+            .retain(|id| s.reports.contains_key(id));
     }
-
+    pub fn metadata(&self, banks: Value, next: Option<u64>, error: Option<String>) {
+        let mut s = self.state.write().unwrap();
+        if s.banks != banks || s.next_due != next || s.schedule_error != error {
+            s.banks = banks;
+            s.next_due = next;
+            s.schedule_error = error;
+            s.revision += 1;
+        }
+    }
+    pub fn update(&self, j: &crate::domain::Job) {
+        let row = crate::history::summary(j);
+        let report = (!crate::history::immutable(j)).then(|| crate::history::report(j));
+        let mut s = self.state.write().unwrap();
+        if s.jobs.insert(j.id.clone(), row).is_none() {
+            s.order.push(j.id.clone());
+        }
+        if !j.active() {
+            s.phases.remove(&j.id);
+            self.cancelled.lock().unwrap().remove(&j.id);
+        }
+        if let Some(r) = report {
+            s.reports.insert(j.id.clone(), r);
+        } else {
+            s.reports.remove(&j.id);
+        }
+        s.revision += 1;
+        let rev = s.revision;
+        s.changed.insert(j.id.clone(), rev);
+    }
+    pub fn remove(&self, ids: &BTreeSet<String>) {
+        let mut s = self.state.write().unwrap();
+        s.order.retain(|id| !ids.contains(id));
+        s.revision += 1;
+        let rev = s.revision;
+        for id in ids {
+            s.jobs.remove(id);
+            s.changed.remove(id);
+            s.phases.remove(id);
+            s.reports.remove(id);
+            s.removed.push_back((rev, id.clone()));
+        }
+        while s.removed.len() > 512 {
+            s.floor = s.removed.pop_front().unwrap().0;
+        }
+    }
     /// Request-log trigger status; only bumps the revision when it changes.
     pub fn set_trigger(&self, trigger: Value) {
         let mut s = self.state.write().unwrap();
@@ -97,35 +136,66 @@ impl Progress {
             json!({"stage":stage,"stageStartedAt":started,"updatedAt":now(),"detail":detail}),
         );
         s.revision += 1;
+        let rev = s.revision;
+        s.changed.insert(id.to_owned(), rev);
     }
-
-    fn jobs(s: &Snapshot) -> Vec<Value> {
-        s.jobs
-            .iter()
-            .map(|job| {
-                let mut job = job.clone();
-                if let Some(p) = job["id"].as_str().and_then(|id| s.phases.get(id)) {
-                    job["progress"] = p.clone();
-                }
-                job
-            })
-            .collect()
+    fn row(s: &Snapshot, id: &str) -> Option<Value> {
+        let mut row = s.jobs.get(id)?.clone();
+        if let Some(phase) = s.phases.get(id) {
+            row["progress"] = phase.clone();
+        }
+        Some(row)
     }
-
     pub fn read(&self, since: Option<&str>, lightweight: bool) -> Option<Value> {
+        self.read_mode(since, lightweight, false)
+    }
+    pub fn read_mode(&self, since: Option<&str>, lightweight: bool, delta: bool) -> Option<Value> {
         let s = self.state.read().unwrap();
         if !s.ready {
             return None;
         }
         let revision = format!("{}:{}", s.epoch, s.revision);
         let changed = since != Some(revision.as_str());
-        let mut v = json!({"revision":revision,"changed":changed,"jobs":if changed {Some(Self::jobs(&s))}else{None},"nextDue":s.next_due,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
+        let mut v = json!({"revision":revision,"changed":changed,"jobs":null,"nextDue":s.next_due,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
+        if changed {
+            let after = since
+                .and_then(|r| r.split_once(':'))
+                .and_then(|(epoch, n)| (epoch == s.epoch).then(|| n.parse::<u64>().ok()).flatten())
+                .filter(|n| delta && *n >= s.floor && *n < s.revision);
+            let mut rows = Vec::new();
+            for (position, id) in s.order.iter().enumerate().rev() {
+                if after.is_some_and(|n| s.changed.get(id).copied().unwrap_or_default() <= n) {
+                    continue;
+                }
+                if let Some(mut row) = Self::row(&s, id) {
+                    if after.is_some() {
+                        row["position"] = json!(s.order.len() - position - 1);
+                    }
+                    rows.push(row);
+                }
+            }
+            if let Some(n) = after {
+                v["delta"] = json!(true);
+                v["previousRevision"] = json!(since);
+                v["removedJobIds"] = json!(
+                    s.removed
+                        .iter()
+                        .filter(|(rev, _)| *rev > n)
+                        .map(|(_, id)| id)
+                        .collect::<Vec<_>>()
+                );
+            }
+            v["jobs"] = Value::Array(rows);
+        }
         if !lightweight {
             v["banks"] = s.banks.clone();
         }
         Some(v)
     }
-
+    pub fn archived(&self, id: &str) -> bool {
+        let s = self.state.read().unwrap();
+        s.ready && s.jobs.contains_key(id) && !s.reports.contains_key(id)
+    }
     pub fn report(&self, id: &str) -> Option<Value> {
         let s = self.state.read().unwrap();
         let mut r = s.reports.get(id)?.clone();
@@ -146,7 +216,7 @@ impl Progress {
                 return Err(crate::host::fault("插件尚未完成初始化"));
             }
             s.jobs
-                .iter()
+                .values()
                 .filter(|j| {
                     id.is_none_or(|id| j["id"] == id)
                         && source.is_none_or(|source| j["source"] == source)

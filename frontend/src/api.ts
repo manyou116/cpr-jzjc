@@ -44,24 +44,29 @@ export async function request<T>(method: string, path: string, body?: unknown): 
 export interface Bootstrap { config: Config; configRevision: number; groups: Group[]; keys: { id: string; name: string }[]; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }
 export const api = {
   bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap'),
-  accounts: async () => {
+  accounts: async (onPage?: (accounts:Account[])=>void) => {
+    const seen=new Set<string>()
     const accounts: Account[] = []; let offset: number | null = 0
     while (offset !== null) {
       const page: { accounts: Account[]; nextOffset: number | null } = await request('GET', `api/accounts?offset=${offset}`)
-      accounts.push(...page.accounts)
+      for (const a of page.accounts) {
+        if (seen.has(a.id)) throw new Error('账户列表发生变化，请刷新后重试')
+        seen.add(a.id); accounts.push(a)
+      }
+      if (page.nextOffset !== null && onPage) onPage(accounts.slice())
       if (page.nextOffset !== null && page.nextOffset <= offset) throw new Error('账户分页未前进，请刷新')
       offset = page.nextOffset
     }
     return { accounts }
   },
   models: (key: string) => request<{ models: string[] }>('GET', `api/models?keyId=${encodeURIComponent(key)}`),
-  progress: (since?: string) => request<{ revision: string; changed: boolean; dispatchReady?: boolean; jobs: Job[] | null; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}`}`),
-  jobs: () => request<{ jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', 'api/jobs'),
+  progress: (since?: string) => request<{ revision: string; changed: boolean; delta?:boolean; previousRevision?:string; removedJobIds?:string[]; filterStatus?:FilterStatus; dispatchReady?: boolean; jobs: Job[] | null; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}&delta=1`}`),
+  jobs: () => request<{ revision?:string; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', 'api/jobs'),
   report: (id: string) => request<Report>('GET', `api/report?id=${encodeURIComponent(id)}`),
   save: (config: Config, revision: number) => request<{ revision: number; config: Config }>('POST', 'api/config', { config, revision }),
   previewConfig: (config: unknown) => request<{ config: Config }>('POST', 'api/config/preview', { config }),
   submit: (accountIds: string[], requestId: string) => request('POST', 'api/submit', { accountIds, requestId }),
-  protections: () => request<{protections: Protection[], error: string | null}>('GET', 'api/protection'),
+  protections: (id?:string) => request<{protections: Protection[], error:string|null}>('GET', id ? `api/protection?accountId=${encodeURIComponent(id)}` : 'api/protection?brief=1'),
   filterStatus: () => request<FilterStatus>('GET', 'api/protection/status'),
   release: (expected: Record<string, string>) => request<{released: number}>('POST','api/protection/release',{expected}),
   recheck: (accountIds: string[], requestId: string) => request('POST','api/protection/recheck',{accountIds,requestId}),

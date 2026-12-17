@@ -28,7 +28,11 @@ try {
       const b=f.bootstrap;let result={ok:true}
       if(input.path==='api/bootstrap')result=b
       else if(input.path==='api/protection/status')result={ready:true,serverTime:Date.now(),lastCall:Date.now(),filtered:18,revision:f.revision}
-      else if(input.path==='api/protection')result={protections:f.leases||[],error:null}
+      else if(input.path==='api/protection'){
+        const q=new URLSearchParams(input.query), id=q.get('accountId')
+        const records=(f.leases||[]).filter(r=>!id||r.accountId===id)
+        result={protections:q.get('brief')==='1'?records.map(({accountId,pausedUntil,releasedAt,lastJobId,events})=>({accountId,pausedUntil,releasedAt,lastJobId,events:events.slice(-1)})):records,error:null}
+      }
       else if(input.path==='api/protection/release'){
         const ids=Object.keys(JSON.parse(input.body).expected)
         for(const r of f.leases)if(ids.includes(r.accountId)){r.releasedAt=Date.now();r.events.push({at:r.releasedAt,action:'manual'})}
@@ -61,6 +65,38 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
+  if (process.env.UI_SCALE==='1') {
+    await page.addInitScript(()=>{
+      const f=window.__fixture, b=f.bootstrap, original=window.codexProxyPlugin.request
+      f.accounts=Array.from({length:1000},(_,i)=>({...f.accounts[0],id:`a-${i}`,email:`acct-${i}@test.invalid`,name:`acct-${i}`,enabled:true}))
+      b.jobs=f.accounts.map((a,i)=>({...b.jobs[0],id:'j'+i,accountId:a.id,accountName:a.name,status:i===999?'running':'completed'}))
+      window.codexProxyPlugin.request=async input=>{
+        const q=new URLSearchParams(input.query), since=q.get('since')
+        let data
+        if(input.path==='api/accounts'){
+          const start=Number(q.get('offset')||0)
+          data={accounts:f.accounts.slice(start,start+500),nextOffset:start===0?500:null}
+        }else if(input.path==='api/progress' && since && q.get('delta')==='1' && f.patch){
+          data={revision:'ui:2',changed:since!=='ui:2',delta:true,previousRevision:since,removedJobIds:['j999'],jobs:[{...b.jobs[3],position:3,status:'running'},{...b.jobs[10],position:10,status:'running'}]}
+        }else{return original(input)}
+        return {status:200,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(data)).buffer}
+      }
+    })
+    await page.goto('http://plugin.test/')
+    await page.waitForFunction(()=>document.querySelectorAll('tbody .identity b').length===100 && document.querySelector('[aria-label="全部账户 1000"]'))
+    const times=await page.evaluate(async()=>{
+      const click=async name=>{
+        const el=document.querySelector(`button[aria-label^="${name}"]`),t=performance.now()
+        el.click();await Promise.resolve();await Promise.resolve();void document.body.offsetHeight
+        return [performance.now()-t,document.querySelectorAll('tbody .identity b').length]
+      }
+      const result=[];for(let i=0;i<5;i++){result.push([await click('检测队列'),await click('全部账户')])}
+      await click('检测队列');window.__fixture.patch=true;return result
+    })
+    for(const [[,filtered],[,unfiltered]] of times){assert.equal(filtered,1);assert.equal(unfiltered,100)}
+    await page.waitForFunction(()=>document.querySelectorAll('tbody .identity b').length===2,null,{timeout:5000})
+    assert.deepEqual(errors,[]);console.log(JSON.stringify({accounts:1000,filterMs:times.map(v=>v[0][0]),allMs:times.map(v=>v[1][0]),multiDelta:true}))
+  } else {
   await page.goto('http://plugin.test/')
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).waitFor()
   await page.getByText('未降智',{exact:true}).first().waitFor()
@@ -739,4 +775,5 @@ try {
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
   console.log(JSON.stringify({ui:'passed',checks:['temporary protection settings, filtered accounts, recheck and batch release','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  }
 } finally {await browser.close()}

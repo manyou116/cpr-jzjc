@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
@@ -20,7 +20,7 @@ type Diagnostics = NonNullable<Report['attempts'][number]['diagnostics']>
 
 const tab = ref('accounts'), loading = ref(true), busy = ref(false), error = ref(''), notice = ref('')
 const tabs = [{ key:'accounts', label:'账户检测', icon:Users }, { key:'settings', label:'参数配置', icon:Settings2 }, { key:'history', label:'检测历史', icon:History }]
-const accounts = ref<Account[]>([]), jobs = ref<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
+const accounts = shallowRef<Account[]>([]), jobs = shallowRef<Job[]>([]), config = ref<Config>(), banks = ref<Banks>()
 const allGroups = ref<Group[]>([])
 const settingsSection = ref('request')
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
@@ -36,17 +36,38 @@ const deleteIds = ref<string[]>([]), deleteOpen = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined, clockTimer: ReturnType<typeof setInterval> | undefined, polling = false, disposed = false, failures = 0, progressRevision: string | undefined
 const clock = ref(Date.now())
 const requestIds = new Map<string,string>()
-const leases = ref(new Map<string,Protection>())
+const leases = shallowRef(new Map<string,Protection>())
 const monitor = ref<FilterStatus>()
 const serverOffset = ref(0), protectionError = ref(''), pausedOnly = ref(false)
 const filterTime = computed(() => clock.value + serverOffset.value)
-const paused = (id:string) => isPaused(leases.value.get(id), filterTime.value)
+const accountById=computed(()=>new Map(accounts.value.map(a=>[a.id,a])))
+const selectedIds=computed(()=>new Set(selected.value))
+const selectedHistoryIds=computed(()=>new Set(historySelected.value))
+const groupById=computed(()=>new Map(allGroups.value.map(g=>[g.id,g.name])))
+const jobById=computed(()=>new Map(jobs.value.map(j=>[j.id,j])))
+const expiresAt=ref(Infinity), activeLeases=shallowRef(new Set<string>())
+function indexLeases(){
+  const now=filterTime.value, ids=new Set<string>(); let next=Infinity
+  for(const [id,row] of leases.value)if(isPaused(row,now)){ids.add(id); next=Math.min(next,row.pausedUntil)}
+  activeLeases.value=ids; expiresAt.value=next
+}
+watch(filterTime,t=>{if(t>=expiresAt.value)indexLeases()})
+const paused = (id:string) => activeLeases.value.has(id)
 const pausedCount = computed(() => accounts.value.filter(a => paused(a.id)).length)
 const showProtection = computed(() => config.value?.protection?.enabled || leases.value.size>0)
 const chosenPaused = computed(() => chosen.value.filter(a=>paused(a.id)).map(a=>a.id))
 const detailId = ref(''), detailOpen = ref(false), releaseOpen = ref(false), onlyRecovery = ref(false)
-const detailLease = computed(() => leases.value.get(detailId.value))
-const detailAccount = computed(() => accounts.value.find(a=>a.id===detailId.value))
+const detailLease = shallowRef<Protection>()
+watch([detailId,detailOpen,leases],async ([id,open],_,invalidate)=>{
+  if(!open || !id)return
+  let stale=false; invalidate(()=>{stale=true})
+  detailLease.value=undefined
+  try {
+    const result=await api.protections(id)
+    if(!stale)detailLease.value=result.protections.find(r=>r.accountId===id)
+  } catch(e){if(!stale){detailOpen.value=false;error.value=(e as Error).message}}
+})
+const detailAccount = computed(() => accountById.value.get(detailId.value))
 const releaseVersions = ref<Record<string,string>>({})
 const detailNext = computed(() => {
   const lease=detailLease.value, p=config.value?.protection
@@ -57,12 +78,12 @@ const detailNext = computed(() => {
   return lease.nextCheckAt <= filterTime.value ? '已到期，等待后台处理' : date(lease.nextCheckAt)
 })
 let loadingLeases = 0, pendingLeaseFetch = false, appliedRevision: number | undefined
-async function refreshProtection(force=false) {
+async function refreshProtection(force=false,pushed?:FilterStatus) {
   if (!config.value?.protection || (pendingLeaseFetch && !force)) return
   pendingLeaseFetch=true
   const seq=++loadingLeases
   try {
-    const status=await api.filterStatus()
+    const status=pushed ?? await api.filterStatus()
     if (seq!==loadingLeases || disposed) return
     serverOffset.value=status.serverTime-Date.now()
     const changed=force || appliedRevision!==status.revision || !!protectionError.value
@@ -71,6 +92,7 @@ async function refreshProtection(force=false) {
       const data=await api.protections()
       if (seq!==loadingLeases || disposed) return
       leases.value=new Map(data.protections.map(r=>[r.accountId,r]))
+      indexLeases()
       appliedRevision=status.revision
       protectionError.value=data.error || ''
     }
@@ -97,8 +119,16 @@ const statuses = computed(() => [{value:'',label:'全部账户状态'},{value:'d
 const accountTone = (a: Account): Tone => !a.enabled ? 'neutral' : ({ normal:'success', error:'danger', quota_paused:'warning', quota_exhausted:'warning', rate_limited:'warning' } as Record<string,Tone>)[a.status] || 'info'
 const latest = computed(() => { const result = new Map<string, Job>(); for (const job of jobs.value) if (!result.has(job.accountId)) result.set(job.accountId, job); return result })
 const jobOf = (a: Account) => latest.value.get(a.id)
-const manualActive = (a: Account) => jobs.value.some(j => j.accountId === a.id && (config.value?.protection?.enabled || j.source === 'manual' || j.source==='recovery') && active(j))
-const canDetect = (a: Account) => a.enabled && a.supported && !manualActive(a)
+const activeSets=computed(()=>{
+  const all=new Set<string>(), locked=new Set<string>()
+  for(const j of jobs.value) if(active(j)) {
+    all.add(j.accountId)
+    if(config.value?.protection?.enabled || j.source==='manual' || j.source==='recovery')locked.add(j.accountId)
+  }
+  return {all,locked}
+})
+const manualActive = (a:Account) => activeSets.value.locked.has(a.id)
+const canDetect = (a: Account) => !loading.value && a.enabled && a.supported && !manualActive(a)
 const filtered = computed(() => accounts.value.filter(a => {
   const j = jobOf(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
@@ -106,7 +136,7 @@ const filtered = computed(() => accounts.value.filter(a => {
     && (!group.value || (group.value === '__ungrouped__' ? !a.groups.length : a.groups.some(g => g.id === group.value)))
     && (!search.value.trim() || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search.value.trim().toLowerCase()))
     && (!pausedOnly.value || paused(a.id))
-    && (!queueOnly.value || jobs.value.some(j => j.accountId === a.id && active(j)))
+    && (!queueOnly.value || activeSets.value.all.has(a.id))
     && (!resultFilter.value || (a.supported ? resultCategory(j) : 'other') === resultFilter.value)
 }))
 const accountSort = ref<TableSort>()
@@ -136,8 +166,8 @@ const sortedAccounts = computed(() => {
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
 const pageCandidates = computed(() => visible.value.filter(canDetect))
-const chosen = computed(() => accounts.value.filter(a => selected.value.includes(a.id) && canDetect(a)))
-const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selected.value.includes(a.id)))
+const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id) && canDetect(a)))
+const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selectedIds.value.has(a.id)))
 const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
 const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
 const scheduledJobs = computed(() => jobs.value.filter(j => j.source === 'schedule' && active(j)).length)
@@ -201,10 +231,10 @@ const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []
 
 const history = computed(() => jobs.value.filter(j => (!historySearch.value || `${j.accountName} ${j.accountId}`.toLowerCase().includes(historySearch.value.toLowerCase())) && (!historyVerdict.value || resultCategory(j) === historyVerdict.value)))
 const historyCounts = computed(() => { const c: Record<string, number> = { degraded:0, no_match:0, other:0 }; for (const j of jobs.value) { const k = resultCategory(j); c[k] = (c[k] ?? 0) + 1 } return c })
-const historyDeletable = (j: Job) => !active(j) && !['pending','attempting'].includes(j.disableState) && !['pending','attempting'].includes(j.groupState)
+const historyDeletable = (j: Job) => !active(j) && j.protectionAction!=='pending' && !['pending','attempting'].includes(j.disableState) && !['pending','attempting'].includes(j.groupState)
 const historyCandidates = computed(() => history.value.filter(historyDeletable))
-const selectedHistory = computed(() => jobs.value.filter(j => historySelected.value.includes(j.id) && historyDeletable(j)))
-const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => historySelected.value.includes(j.id)))
+const selectedHistory = computed(() => jobs.value.filter(j => selectedHistoryIds.value.has(j.id) && historyDeletable(j)))
+const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => selectedHistoryIds.value.has(j.id)))
 const visibleHistory = computed(() => history.value.slice((historyPage.value-1)*historySize.value,historyPage.value*historySize.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
 watch([search,plan,state,group,resultFilter,queueOnly,pausedOnly,pageSize,accountSort], () => { page.value=1 })
@@ -237,10 +267,10 @@ const mobileSort = computed({
 const historyColumns: TableColumn<Job>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'account',label:'账户',kind:'identity',minWidth:230},{key:'result',label:'结论',kind:'custom',minWidth:240},{key:'model',label:'最高候选',kind:'custom',minWidth:200},{key:'createdAt',label:'检测时间',kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:132}]
 
 function selectOne(id:string,checked:boolean) { selected.value=checked ? Array.from(new Set([...selected.value,id])) : selected.value.filter(x => x !== id) }
-function selectPage(checked:boolean) { const ids=pageCandidates.value.map(a => a.id); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.includes(id)) }
+function selectPage(checked:boolean) { const ids=new Set(pageCandidates.value.map(a => a.id)); selected.value=checked ? Array.from(new Set([...selected.value,...ids])) : selected.value.filter(id => !ids.has(id)) }
 function selectHistoryOne(id:string,checked:boolean) { historySelected.value=checked ? Array.from(new Set([...historySelected.value,id])) : historySelected.value.filter(x => x !== id) }
-function selectHistoryAll(checked:boolean) { const ids=historyCandidates.value.map(j => j.id); historySelected.value=checked ? Array.from(new Set([...historySelected.value,...ids])) : historySelected.value.filter(id => !ids.includes(id)) }
-async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=undefined }
+function selectHistoryAll(checked:boolean) { const ids=new Set(historyCandidates.value.map(j => j.id)); historySelected.value=checked ? Array.from(new Set([...historySelected.value,...ids])) : historySelected.value.filter(id => !ids.has(id)) }
+async function refreshJobs() { const r=await api.jobs(); jobs.value=r.jobs; banks.value=r.banks; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value; progressRevision=r.revision }
 function progressText(j: Job | Report) {
   const p=j.progress
   if (j.status==='queued' && !p) return `${j.message} · 已排队 ${Math.max(0,Math.floor((clock.value-(j.createdAt ?? clock.value))/1000))} 秒`
@@ -268,7 +298,7 @@ function detailText(j: Job | Report) {
   const message = running ? progressText(j) : (j.message || '').split('；').map(s => s.trim()).filter(s => s && !verdictLabels.has(s)).join('；')
   if (j.status !== 'failed' && (!running || (j.progress && j.progress.stage !== 'waiting_retry'))) return message
   const failure = 'attempts' in j
-    ? (j.progress || !running ? j.attempts.at(-1)?.diagnostics?.failure : jobs.value.find(job => job.id === j.id)?.failure)
+    ? (j.progress || !running ? j.attempts.at(-1)?.diagnostics?.failure : jobById.value.get(j.id)?.failure)
     : j.failure
   const code = failure?.code ?? failure?.httpStatus
   const reason = code != null ? `错误码 · ${code}` : failure?.classification ? `失败分类 · ${failure.classification}` : ''
@@ -313,7 +343,7 @@ const snapshot = computed(() => {
     ['低置信度复测', `${c.lowConfidenceRetries} 次`], ['每轮挑战数', `${c.challengesPerRound ?? 1} 个`], ['判定规则', c.degradeRule === 'target_mismatch' ? '与目标模型不匹配' : '出现降级模型'], ['降智模型', c.degradedModels?.join('、') || '—'], ['检测器版本', r.bankCommit?.slice(0,12) || '—'], ['lm-detector 提交', r.engineCommit?.slice(0,12) || '—'],
   ] as [string, string | number][]
 })
-const confirmAccounts = computed(() => confirmIds.value.map(id => accounts.value.find(a => a.id === id)).map(a => a ? a.email || a.name : ''))
+const confirmAccounts = computed(() => confirmIds.value.map(id => accountById.value.get(id)).map(a => a ? a.email || a.name : ''))
 const keyName = computed(() => keys.value.find(k => k.id === config.value?.keyId)?.name || config.value?.keyId || '—')
 
 // A separate POST owns the model streams. Never block submit, progress or
@@ -333,14 +363,28 @@ async function dispatchQueue() {
 }
 
 async function refreshProgress() {
-  const r=await api.progress(progressRevision)
-  if (disposed) return
+  const base=progressRevision, before=jobs.value
+  const r=await api.progress(base)
+  if (disposed || progressRevision!==base || before!==jobs.value) return
+  if(r.delta && (r.previousRevision!==base || !base)) {progressRevision=undefined;return}
   progressRevision=r.revision; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value
   if (r.dispatchReady) void dispatchQueue()
-  void refreshProtection()
+  void refreshProtection(false,r.filterStatus)
   if (!r.changed || !r.jobs) return
-  const previousActions=new Map(jobs.value.map(j=>[j.id,j]))
-  jobs.value=r.jobs
+  const previousActions=jobById.value
+  if (r.delta) {
+    const remove=new Set(r.removedJobIds || [])
+    if (!remove.size && !r.jobs.length) return
+    for (const row of r.jobs) remove.add(row.id)
+    const next=jobs.value.filter(j=>!remove.has(j.id))
+    // Positions are in final display order; insert from the head, not the tail.
+    for(const row of r.jobs){
+      const pos=row.position
+      if(pos==null || !Number.isSafeInteger(pos) || pos<0 || pos>next.length){progressRevision=undefined;return}
+      next.splice(pos,0,row)
+    }
+    jobs.value=next
+  } else jobs.value=r.jobs
   if (r.jobs.some(j=>{
     const prev=previousActions.get(j.id)
     return (j.triggerGroupVerified && !prev?.triggerGroupVerified)
@@ -375,9 +419,15 @@ async function poll() {
 }
 function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
 
-async function loadAccounts() { accounts.value=(await api.accounts()).accounts }
+let accountRead=0
+async function loadAccounts(progressive=false) {
+  const seq=++accountRead
+  const apply=(rows:Account[])=>{ if(!disposed && seq===accountRead) accounts.value=rows }
+  const result=await api.accounts(progressive ? apply : undefined)
+  apply(result.accounts)
+}
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function load() { loading.value=true; try { const [b,a]=await Promise.all([api.bootstrap(),api.accounts()]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; accounts.value=a.accounts; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
+async function load() { loading.value=true; try { const [b]=await Promise.all([api.bootstrap(),loadAccounts(true)]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
 function openSubmit(ids:string[],recheck=false) { detailOpen.value=false; onlyRecovery.value=recheck; confirmIds.value=ids; confirmOpen.value=true }
 async function submit() {
   await action(async () => {
@@ -389,7 +439,8 @@ async function submit() {
     dispatchAfter=0
     void dispatchQueue()
     confirmOpen.value=false
-    selected.value=selected.value.filter(id => !confirmIds.value.includes(id))
+    const submitted=new Set(confirmIds.value)
+    selected.value=selected.value.filter(id => !submitted.has(id))
     await refreshJobs()
     notice.value='检测任务已保存，已请求立即执行。'
   })
@@ -400,9 +451,9 @@ async function openReport(id:string) { await action(async () => { report.value=a
 async function cancel(id?:string, source?:'manual'|'schedule'|'error_code'|'recovery') { await action(async () => { await api.cancel(id,source); await refreshJobs() }) }
 async function remove(id:string) { await action(async () => { await api.delete(id); historySelected.value=historySelected.value.filter(x=>x!==id); await refreshJobs() }) }
 function openDelete(ids:string[]) { deleteIds.value=ids; deleteOpen.value=true }
-async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; historySelected.value=historySelected.value.filter(id=>!ids.includes(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }) }
+async function removeSelected() { await action(async () => { const ids=deleteIds.value; const r=await api.deleteMany(ids); deleteOpen.value=false; const removed=new Set(ids); historySelected.value=historySelected.value.filter(id=>!removed.has(id)); await refreshJobs(); notice.value=`已删除 ${r.deleted} 条检测记录${r.skipped ? `，${r.skipped} 条正在执行或处理操作已跳过` : ''}。` }) }
 async function retryDisable(id:string) { await action(async () => { await api.retryDisable(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
-const groupName = (id: string) => allGroups.value.find(g => g.id === id)?.name || id
+const groupName = (id: string) => groupById.value.get(id) || id
 const inGroup = (a: Account, id: string) => a.groups.length === 1 && a.groups[0]?.id === id
 const processingAccounts = computed(() => new Set(jobs.value.filter(j => !historyDeletable(j)).map(j => j.accountId)))
 const canMoveGroup = (a: Account, id: string) => a.supported && !busy.value && !inGroup(a, id) && !processingAccounts.value.has(a.id)
@@ -514,7 +565,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
         <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
-          <template #select="{row}"><ZCheckbox :model-value="selected.includes(row.id)" :disabled="!canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
+          <template #select="{row}"><ZCheckbox :model-value="selectedIds.has(row.id)" :disabled="!canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
@@ -597,7 +648,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <span class="selection-tail"><ZButton type="danger" size="small" :disabled="busy || !selectedHistory.length" @click="openDelete(selectedHistory.map(j=>j.id))">删除所选（{{ selectedHistory.length }}）</ZButton></span>
         </div>
         <ZTable class="history-table" :columns="historyColumns" :data="visibleHistory" :row-key="j=>j.id" empty-text="还没有检测记录">
-          <template #select="{row}"><ZCheckbox :model-value="historySelected.includes(row.id)" :disabled="!historyDeletable(row) || busy" :aria-label="`选择 ${row.accountName} 的检测记录 ${date(row.createdAt)}`" @change="checked=>selectHistoryOne(row.id,checked)" /></template>
+          <template #select="{row}"><ZCheckbox :model-value="selectedHistoryIds.has(row.id)" :disabled="!historyDeletable(row) || busy" :aria-label="`选择 ${row.accountName} 的检测记录 ${date(row.createdAt)}`" @change="checked=>selectHistoryOne(row.id,checked)" /></template>
           <template #account="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.accountName || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.accountName">{{ row.accountName }}</b><small class="mono" :title="row.id">{{ row.accountId }}</small></div></div></template>
           <template #result="{row}">
             <div class="cell-stack">
@@ -643,7 +694,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       </div>
       <template #footer>
         <ZButton v-if="detailAccount && paused(detailId)" :disabled="busy || !canDetect(detailAccount)" @click="openSubmit([detailId],true)">立即复检</ZButton>
-        <ZButton v-if="detailLease && jobs.some(j=>j.id===detailLease?.lastJobId)" @click="detailOpen=false;openReport(detailLease.lastJobId)">查看报告</ZButton>
+        <ZButton v-if="detailLease && jobById.has(detailLease.lastJobId)" @click="detailOpen=false;openReport(detailLease.lastJobId)">查看报告</ZButton>
         <ZButton v-if="paused(detailId)" :disabled="busy" @click="confirmRelease([detailId])">解除暂停</ZButton>
       </template>
     </ZDialog>

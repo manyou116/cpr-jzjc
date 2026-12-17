@@ -1,6 +1,8 @@
+mod accounts;
 mod banks;
 mod domain;
 mod engine;
+mod history;
 mod host;
 mod lmfpd;
 mod management;
@@ -107,6 +109,14 @@ fn registration() -> ManagementRegistration {
         callbacks: vec![],
     }
 }
+async fn archived_report(h: &HostClient, id: &str) -> Result<Value, PluginFault> {
+    let record = host::state_get(h, "jobs", id)
+        .await?
+        .ok_or_else(|| host::fault("报告不存在"))?;
+    let j = domain::Job::from_stored(record.value, host::now())
+        .map_err(|_| host::fault("历史任务格式错误"))?;
+    Ok(history::report(&j))
+}
 async fn handle(
     m: &mut manager::Manager,
     call: TypedCall<ManagementRequest>,
@@ -128,7 +138,11 @@ async fn handle(
         ("GET", "api/bootstrap") => Ok(
             json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
         ),
-        ("GET", "api/protection") => Ok(m.protection.list()),
+        ("GET", "api/protection") => m
+            .protection
+            .filter
+            .list(query("brief") == "1", &query("accountId"))
+            .ok_or_else(|| host::fault("保护名单尚未加载")),
         ("POST", "api/protection/release") => {
             let expected = serde_json::from_value(body["expected"].clone())
                 .map_err(|_| host::fault("缺少保护版本"))?;
@@ -143,17 +157,6 @@ async fn handle(
                 .ok_or_else(|| host::fault("缺少提交ID"))?;
             Ok(json!({"submitted":m.submit(h,ids,request,"recovery").await?}))
         }
-        ("GET", "api/accounts") => {
-            let offset = query("offset").parse::<usize>().unwrap_or(0);
-            let rows = host::accounts(h).await?;
-            let end = (offset + 500).min(rows.len());
-            if offset > rows.len() {
-                return Err(host::fault("账户分页位置无效，请刷新"));
-            }
-            Ok(
-                json!({"accounts":&rows[offset..end],"nextOffset":if end<rows.len(){Some(end)}else{None}}),
-            )
-        }
         ("GET", "api/models") => {
             let models:gateway_plugin_sdk::call::host::ModelListResult=host::meta(h,"host.models.list",json!({"client_key_id":query("keyId"),"protocol":"openai","client_version":concat!("modeltrace-health/", env!("CARGO_PKG_VERSION"))})).await?;
             Ok(json!({"models":models.models}))
@@ -167,17 +170,13 @@ async fn handle(
         ),
         ("GET", "api/report") => {
             let id = query("id");
-            let j = &m
-                .jobs
-                .iter()
-                .find(|(j, _)| j.id == id)
-                .ok_or_else(|| host::fault("报告不存在"))?
-                .0;
-            let mut value = serde_json::to_value(j).unwrap();
-            value.as_object_mut().unwrap().remove("samples");
-            value.as_object_mut().unwrap().remove("challenges");
-            value.as_object_mut().unwrap().remove("pendingOutcome");
-            Ok(value)
+            if let Some(report) = m.progress.report(&id) {
+                Ok(report)
+            } else if m.progress.archived(&id) {
+                archived_report(h, &id).await
+            } else {
+                Err(host::fault("报告不存在"))
+            }
         }
         ("POST", "api/config") => {
             let cfg = serde_json::from_value(body["config"].clone())
@@ -298,8 +297,36 @@ async fn run_queue(
             .ok_or_else(|| host::fault("调用预算不可用"))
     };
     let window = remaining()?;
+    let execution = if maintenance {
+        tokio::time::timeout(
+            window.saturating_sub(Duration::from_secs(6)),
+            manager.lock(),
+        )
+        .await
+        .map_err(|_| host::fault("队列仍在处理其他请求"))?
+        .execution
+        .clone()
+    } else {
+        let Ok(m) = manager.try_lock() else {
+            return Ok(());
+        };
+        m.execution.clone()
+    };
     let mut first = true;
     loop {
+        let permit = if maintenance {
+            tokio::time::timeout(
+                remaining()?.saturating_sub(Duration::from_secs(6)),
+                execution.lock(),
+            )
+            .await
+            .map_err(|_| host::fault("队列仍在执行"))?
+        } else {
+            let Ok(guard) = execution.try_lock() else {
+                return Ok(());
+            };
+            guard
+        };
         let mut m = if maintenance {
             // Queue behind brief management calls instead of silently losing
             // an entire maintenance interval. A fault asks CPR to retry.
@@ -322,6 +349,7 @@ async fn run_queue(
             armed: true,
         };
         m.instance_id = instance_id.to_owned();
+        let mut m = manager::Runner::new(manager, m);
         let result = m.tick(host, budget, window, maintenance && first).await;
         first = false;
         guard.armed = false;
@@ -337,6 +365,7 @@ async fn run_queue(
         // must be able to take the lock throughout a retry countdown.
         let progress = m.progress.clone();
         drop(m);
+        drop(permit);
         if delay.is_zero() {
             tokio::task::yield_now().await;
         } else {
@@ -367,6 +396,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ]))?;
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
+    let accounts = manager.accounts.clone();
     let management_reload = manager.reload_flag();
     let scheduler = manager.protection.filter.clone();
     let monitor = scheduler.clone();
@@ -380,6 +410,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?
         .management(registration(), move |call| {
             let monitor = monitor.clone();
+            let accounts = accounts.clone();
             let manager = manager.clone();
             let progress = progress.clone();
             let reload_signal = management_reload.clone();
@@ -392,27 +423,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|(_, v)| v.into_owned())
                         .unwrap_or_default()
                 };
-                let cached =
-                    if call.request.method == "GET" {
-                        match call.request.path.as_str() {
-                            "api/protection/status" => Some(monitor.status()),
-                            "api/progress" => progress
-                                .read(Some(query("since").as_str()), true)
-                                .map(|mut value| {
-                                    // Computed on every poll, even if only time changed.
-                                    value["dispatchReady"] =
-                                        json!(manager.try_lock().is_ok_and(|m| m.has_due_jobs()));
-                                    value
-                                }),
-                            "api/jobs" => progress.read(None, false),
-                            "api/report" => progress.report(&query("id")),
-                            _ => None,
+                let cached = if call.request.method == "GET" {
+                    match call.request.path.as_str() {
+                        "api/protection/status" => Some(monitor.status()),
+                        "api/protection" if !reload_signal.load(Ordering::SeqCst) => {
+                            monitor.list(query("brief") == "1", &query("accountId"))
                         }
-                    } else {
-                        None
-                    };
+                        "api/progress" => progress
+                            .read_mode(Some(query("since").as_str()), true, query("delta") == "1")
+                            .map(|mut value| {
+                                // Active and unchanged polls need no separate status call.
+                                if value["jobs"].as_array().is_none_or(|jobs| jobs.len() < 100) {
+                                    value["filterStatus"] = monitor.status();
+                                }
+                                // Computed on every poll, even if only time changed.
+                                value["dispatchReady"] = json!(manager.try_lock().is_ok_and(|m| {
+                                    m.execution.try_lock().is_ok() && m.has_due_jobs()
+                                }));
+                                value
+                            }),
+                        "api/jobs" => progress.read(None, false),
+                        "api/report" => progress.report(&query("id")),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let result = if let Some(value) = cached {
                     Ok(value)
+                } else if method == "GET"
+                    && call.request.path == "api/report"
+                    && progress.archived(&query("id"))
+                {
+                    archived_report(&call.host, &query("id")).await
+                } else if method == "GET" && call.request.path == "api/accounts" {
+                    let offset = query("offset").parse::<usize>().unwrap_or(0);
+                    accounts.window(&call.host, offset).await
                 } else if method == "POST" && call.request.path == "api/dispatch" {
                     run_queue(&manager, &call.host, &call.context.instance_id, false)
                         .await
@@ -454,7 +500,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let result = handle(&mut m, call).await;
                     guard.armed = false;
-                    if result.is_err() {
+                    if result.is_err() && m.execution.try_lock().is_ok() {
                         m.loaded = false;
                     }
                     result
