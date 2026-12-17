@@ -1,13 +1,17 @@
 use gateway_plugin_sdk::{Manifest, PROTOCOL_VERSION};
-use semver::Version;
+use semver::{Version, VersionReq};
 
 #[test]
-fn host_manifest_accepts_cpr_366_rc_and_stable() {
+fn host_manifest_accepts_cpr_366_dev_rc_and_stable() {
     let manifest = Manifest::from_author_slice(include_bytes!("../../plugin.json")).unwrap();
     assert_eq!(PROTOCOL_VERSION, 7);
     assert_eq!(manifest.manifest_version, 2);
-    let requirement = manifest.engines.codex_proxy_rs;
+    // CPR stores the requirement as text and parses it again in the admin API.
+    let requirement = VersionReq::parse(&manifest.engines.codex_proxy_rs.to_string()).unwrap();
     for supported in [
+        "3.66.0-dev",
+        "3.66.0-dev+local.1",
+        "3.66.0-dev.1",
         "3.66.0-rc.0",
         "3.66.0-rc.1",
         "3.66.0-rc.2",

@@ -7,11 +7,11 @@
 
 # CPR 账号降智检测
 
-**二开 2.1.27** 基于上游 2.1.19，保留[限时降智保护与恢复复检](docs/usage.md#确认后处理)，优化大账户列表、批量入队、检测并发和历史加载。[升级与性能验证](docs/releases/v2.1.27.md)。本地安装包见 `dist/`，上游 Release 链接不包含本次改动。
+**二开 2.1.28** 支持 CPR `3.66.0-dev`，保留[限时降智保护与恢复复检](docs/usage.md#确认后处理)和 [2.1.27 的性能优化](docs/releases/v2.1.27.md)。[升级说明](docs/releases/v2.1.28.md)。本地安装包见 `dist/`，上游 Release 链接不包含本次改动。
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.66.0 RC / 正式版](https://img.shields.io/badge/CPR-3.66.0_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.66.0-rc.1)
+[![CPR 3.66.0 开发版 / RC / 正式版](https://img.shields.io/badge/CPR-3.66.0_dev_%2F_RC_%2F_stable-2563eb.svg)](https://github.com/zyycn/codex-proxy-rs/releases/tag/v3.66.0-rc.1)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目使用 [lm-detector](https://github.com/Ikaleio/lm-detector) 的数字指纹方法与参考库
 
@@ -50,9 +50,9 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.27（二开）** |
-| CPR 宿主 | **3.66.0-rc.N 和 3.66.0 正式版**，使用 3.66.0-rc.1 SDK 构建 |
-| 平台 | **Linux x86_64，glibc 2.36+** |
+| 插件版本 | **2.1.28（二开）** |
+| CPR 宿主 | **3.66.0-dev、3.66.0-rc.N 和 3.66.0 正式版**，使用 3.66.0-rc.1 SDK 构建 |
+| 平台 | **Linux x86_64 / ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
 
@@ -60,14 +60,12 @@
 
 ### 首次安装
 
-1. 使用本次构建的 `personal.modeltrace-health-2.1.27-x86_64-unknown-linux-gnu.tar.gz`，可用同名 `.sha256` 文件校验。
+1. 按宿主 CPU 选择 `personal.modeltrace-health-2.1.28-x86_64-unknown-linux-gnu.tar.gz` 或 `personal.modeltrace-health-2.1.28-aarch64-unknown-linux-gnu.tar.gz`，可用同名 `.sha256` 文件校验。
 2. 在 CPR 中打开「插件管理 → 安装插件 → 上传包」，上传下载的安装包并启用。
 3. 打开「账号降智检测 → 参数配置」，选择已有计量 Key，确认请求模型及判定规则，点击「保存全部参数」。
 4. 回到「账户检测」，先选择一个账户执行检测，在报告中查看结果，再按需启用批量检测或定时检查。
 
 在高级设置中核对调度范围及失败策略。调度绑定不可重叠；新增调度能力可能默认全局绑定并在回调失败时拒绝请求。业务优先时建议只绑定目标 OpenAI 范围并选择委托。
-
-本次仅提供 Linux x86_64 安装包。ARM64 宿主可继续使用 [v2.1.18](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.18)。
 
 检测请求由宿主绑定到账户 ID，沿用该账户的代理，并计入所选 Key 的用量。Key 的账户分组和模型权限由宿主校验，插件页面只读取 Key ID 和名称。
 
@@ -75,7 +73,7 @@
 
 ### 更新现有实例
 
-2.1.27 请上传安装包并切换现有实例。升级会保留原有保护设置和暂停记录，首次加载时会建立历史摘要索引。新安装默认关闭临时暂停，核对调度绑定后，可在「参数配置 → 降智处理」开启。
+在 CPR 中将现有实例切换到 2.1.28，保留原有配置、检测历史和暂停记录。使用 3.66.0-dev 的宿主需要切换到新包后启动，旧包的版本声明不会随代码更新。新安装默认关闭临时暂停，核对调度绑定后，可在「参数配置 → 降智处理」开启。
 
 [2.1.19](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.19) 支持日志触发检测未降智后自动移回正常分组（默认关闭）。账户列表支持表头排序和订阅配色，参数配置改为单卡片切换。详见[发行说明](docs/releases/v2.1.19.md)。
 
