@@ -91,6 +91,14 @@ pub enum RequestRejectedAction {
     Disable,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeMode {
+    #[default]
+    Fingerprint,
+    Candy,
+}
+
 /// How a scored round is judged degraded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,6 +113,8 @@ pub enum DegradeRule {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Config {
+    pub probe_mode: ProbeMode,
+    pub fast_mode: bool,
     pub request_model: String,
     pub key_id: String,
     pub temperature: Option<f64>,
@@ -170,6 +180,8 @@ fn default_trigger_cooldown() -> u32 {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            probe_mode: ProbeMode::Fingerprint,
+            fast_mode: false,
             request_model: "gpt-6.1-sol".into(),
             key_id: String::new(),
             temperature: None,
@@ -214,6 +226,7 @@ impl Config {
         let Some(fields) = value.as_object_mut() else {
             return false;
         };
+        fields.remove("cacheMinutes"); // v2.1.33 setting, never consulted or exported
         let retired = match fields.get("detectionMode").and_then(|v| v.as_str()) {
             Some("fingerprint") => false,
             Some("effort_injection") => true,
@@ -313,7 +326,9 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        if (self.degrade_rule == DegradeRule::DegradedModel && self.degraded_models.is_empty())
+        if (self.probe_mode == ProbeMode::Fingerprint
+            && self.degrade_rule == DegradeRule::DegradedModel
+            && self.degraded_models.is_empty())
             || self.degraded_models.len() > 128
             || self.aliases.len() > 64
         {
@@ -330,10 +345,14 @@ impl Config {
         validate_scope("日志触发", &self.trigger_plans, &self.trigger_groups)?;
         let mut referenced = self.degraded_models.clone();
         referenced.extend(self.aliases.values().cloned());
-        if let Some(missing) = referenced.iter().find(|m| !model_ids.contains(m)) {
+        if self.probe_mode == ProbeMode::Fingerprint
+            && let Some(missing) = referenced.iter().find(|m| !model_ids.contains(m))
+        {
             return Err(format!("当前指纹库不存在模型：{missing}"));
         }
-        if self.degrade_rule == DegradeRule::TargetMismatch {
+        if self.probe_mode == ProbeMode::Fingerprint
+            && self.degrade_rule == DegradeRule::TargetMismatch
+        {
             let target = self.canonical(&self.request_model);
             if !model_ids.iter().any(|m| m == target) {
                 return Err(format!(
@@ -536,7 +555,9 @@ pub struct Score {
 pub struct Round {
     pub number: u32,
     pub verdict: String,
-    // Archived non-fingerprint rounds have no ranking.
+    // A quick check records the actual number instead of inventing a model score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<u32>,
     pub score: Option<Score>,
     pub finished_at: u64,
 }
@@ -612,6 +633,9 @@ pub struct Job {
     pub finished_at: Option<u64>,
     pub next_at: u64,
     pub config: Config,
+    /// Read-only provenance for historical v2.1.33 reports; new jobs never set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_at: Option<u64>,
     pub bank_hash: Option<String>,
     pub bank_commit: Option<String>,
     pub engine_commit: String,
@@ -628,6 +652,10 @@ pub struct Job {
     pub pending_outcome: Option<ProbeOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_revision: Option<u64>,
+    /// Only changes when the protection switch is toggled. Older records and
+    /// their control state both default to None until the first switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -724,9 +752,14 @@ impl Job {
         Ok(job)
     }
 
+    pub fn is_candy(&self) -> bool {
+        self.config.probe_mode == ProbeMode::Candy
+    }
     pub fn can_disable(&self) -> bool {
         self.verdict == "degraded"
-            || (self.status == "failed"
+            || (!self.is_candy()
+                && !self.config.fast_mode
+                && self.status == "failed"
                 && matches!(
                     self.config.request_rejected_action,
                     RequestRejectedAction::Disable
@@ -808,6 +841,13 @@ impl Job {
     pub fn active(&self) -> bool {
         ["queued", "running"].contains(&self.status.as_str())
     }
+    pub fn retry_limit(&self) -> u32 {
+        if self.config.fast_mode {
+            self.config.failure_retries.min(1)
+        } else {
+            self.config.failure_retries
+        }
+    }
     pub fn waiting_for_retry(&self) -> bool {
         self.active()
             && self.round_attempts > 0
@@ -835,6 +875,18 @@ impl Job {
     pub fn round_ready(&self) -> bool {
         !self.challenges.is_empty() && self.samples.len() >= self.challenges.len()
     }
+    pub fn confirm(&mut self, degraded: bool) -> &'static str {
+        if !degraded {
+            self.consecutive = 0;
+            return "no_match";
+        }
+        self.consecutive += 1;
+        if self.consecutive >= self.config.confirmation_rounds {
+            "degraded"
+        } else {
+            "suspected"
+        }
+    }
     pub fn classify(&mut self, score: &Score) -> &'static str {
         // No ranking (not like a model reply / unscorable): retest within the low-confidence budget.
         if score.results.is_empty() || score.prediction.is_empty() {
@@ -855,29 +907,14 @@ impl Job {
         let Some(probability) = score.probability else {
             // Ranking-only round (fewer than three replies): upstream gives no confidence, so the
             // top candidate and the consecutive-round confirmation decide alone.
-            return if degraded_top {
-                self.consecutive += 1;
-                if self.consecutive >= cfg.confirmation_rounds {
-                    "degraded"
-                } else {
-                    "suspected"
-                }
-            } else {
-                self.consecutive = 0;
-                "no_match"
-            };
+            return self.confirm(degraded_top);
         };
         if probability * 100.0 < cfg.low_confidence_percent {
             self.consecutive = 0;
             return "low_confidence";
         }
         if degraded_top && probability * 100.0 >= cfg.degraded_percent {
-            self.consecutive += 1;
-            if self.consecutive >= cfg.confirmation_rounds {
-                "degraded"
-            } else {
-                "suspected"
-            }
+            self.confirm(true)
         } else {
             self.consecutive = 0;
             if probability * 100.0 < cfg.degraded_percent {

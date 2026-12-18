@@ -27,6 +27,12 @@ try {
       window.__calls.push(input)
       const b=f.bootstrap;let result={ok:true}
       if(input.path==='api/bootstrap')result=b
+      else if(input.path==='api/groups')result={groups:[...b.groups,{id:'new-empty',name:'空白目标组'}]}
+      else if(input.path==='api/move-group'){
+        const {accountIds,groupId}=JSON.parse(input.body)
+        for(const a of f.accounts)if(accountIds.includes(a.id))a.groups=[{id:groupId,name:'空白目标组'}]
+        result={moved:accountIds,unchanged:[],skipped:[],unverified:[]}
+      }
       else if(input.path==='api/protection/status')result={ready:true,serverTime:Date.now(),lastCall:Date.now(),filtered:18,revision:f.revision}
       else if(input.path==='api/protection'){
         const q=new URLSearchParams(input.query), id=q.get('accountId')
@@ -45,7 +51,7 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
-      else if(input.path==='api/report')result=f.report
+      else if(input.path==='api/report')result=f.reports?.[new URLSearchParams(input.query).get('id')] ?? f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
       else if(input.path==='api/config'){const data=JSON.parse(input.body);b.config=data.config;b.configRevision++;result={config:data.config,revision:b.configRevision}}
       else if(input.path==='api/config/preview')result={config:JSON.parse(input.body).config}
@@ -728,14 +734,150 @@ try {
   await page.evaluate(()=>{Object.defineProperty(document,'hidden',{configurable:true,value:false});document.dispatchEvent(new Event('visibilitychange'))})
   await page.waitForFunction(count=>window.__calls.filter(c=>c.path==='api/progress').length>count,paused,{timeout:1500})
   const paths=await page.evaluate(()=>window.__calls.map(c=>c.path))
+  // Batch move snapshots the selection across filters and does not submit a probe.
+  await page.goto('http://plugin.test/')
+  const moveButton=page.getByRole('button',{name:'移入指定分组（3）',exact:true})
+  for(const name of ['user','account-2','account-3']) await page.getByLabel(`选择 ${name}@example.com`,{exact:true}).locator('..').click()
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('user@example.com')
+  await moveButton.click()
+  const moveDialog=page.getByRole('dialog',{name:'移入指定分组',exact:true})
+  await moveDialog.getByText('其中 2 个不在当前页',{exact:false}).waitFor()
+  assert(await moveDialog.getByRole('button',{name:'确认移入'}).isDisabled())
+  await moveDialog.getByRole('button',{name:'取消'}).click()
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/move-group').length),0)
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
+  await moveButton.click()
+  await moveDialog.getByLabel('批量移组目标分组',{exact:true}).click()
+  await page.getByRole('option',{name:'空白目标组',exact:true}).click()
+  await page.getByRole('listbox').waitFor({state:'hidden'})
+  await page.screenshot({path:resolve(shots,'batch-group.png'),animations:'disabled'})
+  await moveDialog.getByRole('button',{name:'确认移入'}).click()
+  await page.getByText('已移入「空白目标组」3 个账户',{exact:true}).waitFor()
+  assert.equal(await page.locator('tbody').getByText('空白目标组',{exact:true}).count(),3)
+  assert.equal(await moveButton.count(),0)
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c.method==='POST').map(c=>[c.path,JSON.parse(c.body)])),[['api/move-group',{accountIds:['acct-test','acct-2','acct-3'],groupId:'new-empty'}]])
+  // A single saved mode applies to the queue. Reports use the job snapshot.
+  await page.goto('http://plugin.test/')
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await page.getByText('糖果题快检',{exact:true}).click()
+  await page.getByText('每轮只问一道糖果题',{exact:false}).waitFor()
+  assert.equal(await page.getByLabel('每轮挑战数',{exact:true}).count(),0)
+  await page.screenshot({path:resolve(shots,'candy-mode.png'),animations:'disabled'})
+  await page.getByRole('button',{name:'判定与复测',exact:true}).click()
+  await page.getByRole('spinbutton',{name:'连续确认轮数'}).fill('2')
+  assert.equal(await page.getByLabel('降智判定阈值（%）').count(),0)
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.probeMode==='candy')
+  await page.evaluate(()=>{
+    const f=window.__fixture,b=f.bootstrap,j=b.jobs[0]
+    Object.assign(j,{probeMode:'candy',answer:21,status:'completed',verdict:'no_match',message:'未降智',prediction:null,probability:null,roundCount:2})
+    Object.assign(f.report,{config:b.config,status:j.status,verdict:j.verdict,message:j.message,bankHash:null,bankCommit:null,
+      rounds:[{number:1,answer:23,score:null,verdict:'suspected',finishedAt:Date.now()-1000},{number:2,answer:21,score:null,verdict:'no_match',finishedAt:Date.now()}]})
+    f.report.attempts=f.report.attempts.slice(0,2)
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.getByRole('button',{name:'账户检测',exact:true}).click()
+  const quickRow=page.locator('tbody tr').filter({hasText:'user@example.com'})
+  await quickRow.getByText('糖果题快检 · 回答 21',{exact:true}).waitFor()
+  await quickRow.getByRole('button',{name:'检测',exact:true}).click()
+  const quickConfirm=page.getByRole('dialog',{name:'开始账户检测',exact:true})
+  await quickConfirm.getByText('连续答错 2 轮确认降智',{exact:false}).waitFor()
+  await quickConfirm.getByRole('button',{name:'取消',exact:true}).click()
+  await quickRow.getByRole('button',{name:'报告',exact:true}).click()
+  const quickReport=page.getByRole('dialog',{name:'检测报告',exact:true})
+  await quickReport.getByText('第 1 轮 · 实际回答 23',{exact:true}).waitFor()
+  await quickReport.getByText('第 2 轮 · 实际回答 21',{exact:true}).waitFor()
+  assert.equal(await quickReport.getByText('旧版检测记录',{exact:true}).count(),0)
+  await page.screenshot({path:resolve(shots,'candy-report.png'),animations:'disabled'})
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const f=window.__fixture,b=f.bootstrap,base=b.jobs[0],now=Date.now()-10000
+    f.reports={}
+    b.jobs=Array.from({length:12},(_,i)=>{
+      const id='history-'+i,at=now-i*1800000,answer=[21,23,25,21][i%4],failed=i===3,fp=i===4
+      const row={...base,id,source:i<2?'recovery':i===2?'error_code':i%2?'schedule':'manual',createdAt:at-71500,finishedAt:at,
+        probeMode:fp?'fingerprint':'candy',answer:fp||failed?null:answer,verdict:failed?'inconclusive':answer===21?'no_match':'degraded',
+        status:failed?'failed':'completed',roundCount:failed?0:1,attemptCount:1,requestMs:71500-i*2320,
+        prediction:fp?'gpt-6.3-astra':null,probability:fp?0.876:null,message:failed?'请求超时':''}
+      f.reports[id]={...f.report,...row,config:{...b.config,requestModel:'gpt-6.3-astra',probeMode:row.probeMode,confirmationRounds:1},
+        trigger:null,protectionWindow:{firstPausedAt:now-7200000,pausedUntil:now+36000000},protectionAction:i===0?'recovered':'paused',
+        rounds:failed?[]:[{number:1,answer:row.answer,score:null,verdict:row.verdict,finishedAt:at}],attempts:f.report.attempts.slice(0,1)}
+      return row
+    })
+    b.jobs.push({...base,accountId:'different-id',id:'foreign',answer:999})
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  const mini=quickRow.locator('.track-mini button')
+  await mini.nth(9).waitFor();assert.equal(await mini.count(),10)
+  const reads=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length)
+  await mini.last().click()
+  const timeline=quickReport.locator('.timeline'),entries=timeline.locator('.tl-row')
+  await timeline.waitFor();assert.equal(await entries.count(),5)
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length),reads+1)
+  assert.equal(await timeline.locator('.track button').count(),10)
+  assert.match(await entries.first().innerText(),/71.5 秒/)
+  assert.match(await entries.nth(4).innerText(),/gpt-6.3-astra · 87.6%/)
+  assert(await quickReport.locator('.rpt-facts dd').evaluateAll(els=>els.every(e=>e.scrollWidth<=e.clientWidth+1)))
+  await page.screenshot({path:resolve(shots,'timeline.png'),animations:'disabled'})
+  await timeline.getByRole('button',{name:'上一次'}).click()
+  await quickReport.getByText('第 1 轮 · 实际回答 23',{exact:true}).waitFor()
+  await timeline.getByRole('button',{name:'下一次'}).click()
+  await quickReport.getByText('第 1 轮 · 实际回答 21',{exact:true}).waitFor()
+  await timeline.getByText('展开全部 12 条').click();assert.equal(await entries.count(),12)
+  assert.doesNotMatch(await timeline.innerText(),/999/)
+  await entries.last().click();await timeline.getByText('1 / 12',{exact:true}).waitFor()
+  await timeline.getByRole('button',{name:'最新',exact:true}).click();await timeline.getByText('12 / 12',{exact:true}).waitFor()
+  await timeline.getByText('收起历史').click();await timeline.locator('.track button').first().click()
+  await timeline.getByText('3 / 12',{exact:true}).waitFor()
+  await timeline.getByRole('button',{name:'最新',exact:true}).click();await timeline.getByText('12 / 12',{exact:true}).waitFor()
+  await page.setViewportSize({width:390,height:844})
+  await timeline.scrollIntoViewIfNeeded()
+  assert(await timeline.evaluate(el=>el.scrollWidth<=el.clientWidth+1))
+  await page.screenshot({path:resolve(shots,'timeline-mobile.png'),animations:'disabled'})
+  await page.setViewportSize({width:1440,height:1050})
+  // Fast scheduling is opt-in. Cached reports never pretend a model request occurred.
+  await page.goto('http://plugin.test/')
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await page.getByText('糖果题快检',{exact:true}).click()
+  await page.getByLabel('极速调度',{exact:true}).locator('..').click()
+  assert.equal(await page.getByLabel('正常结果缓存（分钟）').count(),0)
+  await page.getByRole('spinbutton',{name:/并行检测数/}).fill('16')
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.fastMode && !('cacheMinutes' in window.__fixture.bootstrap.config))
+  await page.screenshot({path:resolve(shots,'fast-settings.png'),animations:'disabled'})
+  await page.evaluate(()=>{
+    const f=window.__fixture,b=f.bootstrap,j=b.jobs[0],now=Date.now()
+    Object.assign(j,{probeMode:'candy',cachedAt:now-120000,finishedAt:now,createdAt:now-1000,status:'completed',verdict:'no_match',message:'复用正常结果，未发送模型请求',prediction:null,probability:null,attemptCount:0,roundCount:0})
+    Object.assign(f.report,{config:b.config,cachedAt:j.cachedAt,status:j.status,verdict:j.verdict,message:j.message,bankHash:null,bankCommit:null,rounds:[],attempts:[]})
+    for(let i=2;i<11;i++) b.jobs.push({...j,id:'fast-'+i,accountId:'acct-'+i,cachedAt:null,createdAt:now-30000,finishedAt:i>7?now-1000:null,status:i<=5?'running':i<=7?'queued':'completed',inFlight:i<=4,attemptCount:i>7?1:0,answer:i>7?21:undefined,verdict:i>7?'no_match':'',message:i>7?'未降智':'等待检测',progress:i===5?{stage:'waiting_retry',stageStartedAt:now,updatedAt:now,detail:{nextAt:now+25000}}:undefined})
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.getByRole('button',{name:'账户检测',exact:true}).click()
+  const stats=page.getByLabel('极速调度状态')
+  await stats.getByText('实际并发 3 / 4',{exact:true}).waitFor()
+  await stats.getByText('等待重试 1',{exact:true}).waitFor()
+  await page.screenshot({path:resolve(shots,'fast-queue.png'),animations:'disabled'})
+  await quickRow.getByText('非实测',{exact:true}).waitFor()
+  assert.equal(await quickRow.getByText('未降智',{exact:true}).count(),0)
+  await quickRow.getByRole('button',{name:'报告',exact:true}).click()
+  await quickReport.getByText('旧版本沿用了历史结果',{exact:false}).waitFor()
+  await page.keyboard.press('Escape')
+  await quickRow.getByRole('button',{name:'检测',exact:true}).click()
+  assert.equal(await quickConfirm.getByLabel(/强制重测/).count(),0)
+  await quickConfirm.getByRole('button',{name:'加入检测队列'}).click()
+  await page.waitForFunction(()=>window.__calls.some(c=>c.path==='api/submit' && !('force' in JSON.parse(c.body))))
   // Protection deliberately added only at the end to preserve legacy default coverage.
   await page.goto('http://plugin.test/')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
   await page.getByRole('button',{name:'降智处理',exact:true}).click()
+  const jobReads=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/jobs').length)
   await page.getByLabel('确认降智后临时暂停调度',{exact:true}).locator('..').click()
+  await page.getByText('可以直接保存，无需清空队列。',{exact:false}).waitFor()
   await page.getByRole('spinbutton',{name:'单次暂停（小时）'}).fill('8')
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.protection.hours===8)
+  await page.getByText('参数已保存。新任务使用新模式，已有任务继续检测并保留报告。',{exact:true}).waitFor()
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/jobs').length),jobReads)
   await page.evaluate(()=>{
     const f=window.__fixture,t=Date.now()
     f.leases=['acct-test','acct-2'].map((accountId,i)=>({accountId,firstPausedAt:t-60000,pausedUntil:t+3600000,maxPausedUntil:t+7200000,nextCheckAt:t+1500000,recheckCount:0,renewCount:0,source:'manual',lastJobId:'fixture-'+i,releasedAt:null,events:[{at:t-60000,action:'paused'}]}))

@@ -1,7 +1,11 @@
 {
   "repository": "https://github.com/Ikaleio/lm-detector",
-  "commit": "70159b7536a2ceb55c478c8c9472da81d3627e59",
-  "sdk": "sdk/rust (lmfpd 0.2.0)",
+  "commit": "99c77bca4a9e07c9d17b9f3e44fd0c274e3356b7",
+  "sdk": "sdk/rust (lmfpd 0.3.0, offline scoring)",
   "data": "https://lm.ikale.io/data/bundle.json + shared_detector.bin",
-  "detectorSha256": "a55d4bb275b09b630d9deeeac5a119077869a40dc65132ffff0ab87e58b7c9e9"
+  "detectorSha256": "a209ffa4f8b88620c884bbb3ae4494308b2a81d95996672f034413cb759ebf0f",
+  "bundleSha256": "8e2b1b1dc28afa29a79b28d8dd8bb9d9986d68fd53c565d33f8392e820dddfd1",
+  "builtAt": "2026-12-17T10:18:43.421Z",
+  "npmVersion": "0.0.1797503137006",
+  "previousPackedSha256": "89ba2fc1c08f37a57eba0a0992538a4f2ba8fac4f4f25c365f7819ff3d4d9a72"
 }

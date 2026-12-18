@@ -79,6 +79,8 @@ impl<'a> Runner<'a> {
 pub struct Control {
     pub config: Config,
     pub config_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mode_revision: Option<u64>,
     pub job_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inserting: Vec<Intent>,
@@ -126,6 +128,7 @@ impl Default for Control {
         Self {
             config: Config::default(),
             config_revision: 0,
+            mode_revision: None,
             job_ids: vec![],
             inserting: vec![],
             active_bank: b.hash.clone(),
@@ -150,6 +153,7 @@ pub struct Manager {
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
     history: History,
+    dispatch: crate::fast::Dispatch,
     pub loaded: bool,
     reload_required: Arc<AtomicBool>,
     pub engine: Engine,
@@ -170,6 +174,7 @@ impl Manager {
             version: None,
             jobs: vec![],
             history: History::default(),
+            dispatch: Default::default(),
             loaded: false,
             reload_required: Arc::new(AtomicBool::new(false)),
             engine: Engine::new(),
@@ -227,9 +232,25 @@ impl Manager {
         Ok(())
     }
     async fn commit_protection(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
+        let job = &self.jobs[i].0;
+        // The editor revision is a CAS token, not a protection policy version.
+        // Still fence mode toggles (even off -> on), identity changes and bank changes.
+        let mut compatible = job.mode_revision == self.control.mode_revision
+            && (job.protection_revision == Some(self.control.config_revision)
+                || job.config.same_policy(&self.control.config))
+            && job
+                .bank_hash
+                .as_ref()
+                .is_none_or(|b| b == &self.control.active_bank);
+        if compatible
+            && job.status == "completed"
+            && matches!(job.verdict.as_str(), "degraded" | "no_match")
+        {
+            compatible = job.identity.is_some() && self.check_identity(host, i).await.is_ok();
+        }
         let action = match self
             .protection
-            .apply(host, &self.jobs[i].0, self.control.config_revision)
+            .apply(host, &self.jobs[i].0, compatible)
             .await
         {
             Ok(action) => action,
@@ -291,6 +312,7 @@ impl Manager {
         }
         self.loaded = false;
         self.jobs.clear();
+        self.dispatch = Default::default();
         self.protection.load(host).await?;
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
@@ -361,6 +383,7 @@ impl Manager {
         self.control.pending_schedule = None;
         self.archive(host).await?;
         self.save(host).await?;
+        self.progress.set_dispatch_limit(self.concurrency());
         self.progress.reset(
             self.summaries(),
             self.jobs
@@ -383,6 +406,38 @@ impl Manager {
             .collect();
         let missing_builtin = !self.control.banks.iter().any(|b| b.hash == builtin.hash);
         if stale.is_empty() && !missing_builtin {
+            return Ok(());
+        }
+        // A bundled bank has no host chunks. A same-engine upgrade must not
+        // leave its old metadata pointing at bytes no longer in the binary.
+        if missing_builtin
+            && stale.is_empty()
+            && let Ok(old) = self.bank(&self.control.active_bank)
+        {
+            self.control.banks.insert(0, builtin.clone());
+            self.control.update = Update::default();
+            // Never override an explicitly downloaded bank or silently delete
+            // user-selected models. Incompatible configs keep the old bytes.
+            if old.chunks == 0 && old.hash == banks::previous_hash() {
+                let ids = builtin
+                    .models
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .collect::<Vec<_>>();
+                match self.control.config.validate(&ids) {
+                    Ok(()) => {
+                        self.control.active_bank = builtin.hash;
+                        if self.control.previous_bank.is_none() {
+                            self.control.previous_bank = Some(old.hash);
+                        }
+                    }
+                    Err(reason) => {
+                        self.control.update.error = Some(format!(
+                            "已保留旧内置库：{reason}。调整配置后可恢复新版内置库"
+                        ))
+                    }
+                }
+            }
             return Ok(());
         }
         for b in &stale {
@@ -549,16 +604,6 @@ impl Manager {
         if revision != self.control.config_revision {
             return Err(fault("配置已由其他页面更新，请刷新后重试"));
         }
-        if config.protection.enabled != self.control.config.protection.enabled
-            && self
-                .jobs
-                .iter()
-                .any(|(j, _)| j.active() || j.actions_pending())
-        {
-            return Err(fault(
-                "检测或账户操作尚未结束，请先等待或取消，再切换临时暂停模式",
-            ));
-        }
         config.retention_days = HISTORY_RETENTION_DAYS;
         config
             .validate(
@@ -596,8 +641,19 @@ impl Manager {
             (false, true) => self.control.error_trigger.error = None,
             _ => {}
         }
-        self.control.config = config;
+        // Fence old automatic actions in the same CAS as the new configuration.
+        // Do not rewrite jobs here: an in-flight probe owns its record version.
         self.control.config_revision += 1;
+        if config.protection.enabled != self.control.config.protection.enabled {
+            self.control.mode_revision = Some(self.control.config_revision);
+        }
+        if config.fast_mode != self.control.config.fast_mode
+            || !config.same_policy(&self.control.config)
+        {
+            self.dispatch = Default::default();
+        }
+        self.control.config = config;
+        self.progress.set_dispatch_limit(self.concurrency());
         self.save(host).await?;
         // 调小保留条数后立即生效。
         self.prune(host).await
@@ -731,6 +787,19 @@ impl Manager {
             if !a.supported || !a.enabled {
                 return Err(fault(format!("账户未启用或不支持检测：{}", a.name)));
             }
+            if cfg.fast_mode && busy.contains(id.as_str()) {
+                // Never create another probe for an account that already has work.
+                // A manual request can follow the existing task; the original source owns it.
+                if matches!(input_source, "manual" | "recovery")
+                    && let Some((j, _)) = self
+                        .jobs
+                        .iter()
+                        .find(|(j, _)| j.account_id == *id && j.active())
+                {
+                    selected.push((j.id.clone(), None));
+                }
+                continue;
+            }
             if (cfg.protection.enabled || lease.is_some()) && busy.contains(id.as_str())
                 || by_source.contains(&(id.as_str(), source))
                 || by_source.contains(&(id.as_str(), "recovery"))
@@ -833,6 +902,7 @@ impl Manager {
                 }
             }
             let job = Job {
+                cached_at: None,
                 id: id.clone(),
                 account_id,
                 account_name,
@@ -848,6 +918,7 @@ impl Manager {
                 next_at: 0,
                 protection_revision: (cfg.protection.enabled || generation.is_some())
                     .then_some(self.control.config_revision),
+                mode_revision: self.control.mode_revision,
                 protection_generation: generation,
                 protection_action: None,
                 protection_window: None,
@@ -1055,13 +1126,27 @@ impl Manager {
         let mirror = self.control.config.mirror_prefix.clone();
         let result = tokio::time::timeout(std::time::Duration::from_secs(24), async {
             let data = banks::download(host, &mirror, None).await?;
-            banks::validate(&mut self.engine, &data)
+            banks::inspect_download(data).await
         })
         .await
         .unwrap_or_else(|_| Err(fault("更新检查超过24秒，当前指纹库保持可用")));
         match result {
             Ok(bank) => {
                 let current = self.active_bank();
+                // A CDN fallback can lag the primary by several releases. Do not
+                // advertise it as a forward update over a newer built-in copy.
+                if let (Ok(remote), Ok(active)) = (
+                    chrono::DateTime::parse_from_rfc3339(&bank.built_at),
+                    chrono::DateTime::parse_from_rfc3339(&current.built_at),
+                ) && remote < active
+                {
+                    self.control.update.available = None;
+                    self.control.update.added.clear();
+                    self.control.update.removed.clear();
+                    self.control.update.error =
+                        Some("数据源版本早于当前指纹库，已保留当前版本，请稍后重试".into());
+                    return self.save(host).await;
+                }
                 self.control.update.added = bank
                     .models
                     .iter()
@@ -1074,7 +1159,7 @@ impl Manager {
                     .filter(|m| !bank.models.iter().any(|n| n.id == m.id))
                     .map(|m| m.id.clone())
                     .collect();
-                self.control.update.available = if bank.hash != current.hash {
+                self.control.update.available = if bank.commit != current.commit {
                     Some(bank)
                 } else {
                     None
@@ -1125,13 +1210,16 @@ impl Manager {
         if banks::hash(&data) != candidate.hash {
             return Err(fault("下载内容与检查时摘要不一致，请重新检查"));
         }
-        let mut bank = banks::validate(&mut self.engine, &data)?;
+        let mut bank = candidate;
         self.control
             .config
             .validate(&bank.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
             .map_err(fault)?;
         if new_bank {
-            let chunks = banks::encode(&data)?;
+            // Re-check the exact bytes against the stored candidate and verify
+            // the size before discarding a previous online copy.
+            let (checked, chunks) = banks::prepare_update(data).await?;
+            bank = checked;
             // Only discard a rollback copy once we know the replacement fits.
             if replace_previous {
                 self.control.previous_bank = None;
@@ -1145,6 +1233,7 @@ impl Manager {
         }
         self.control.previous_bank = Some(self.control.active_bank.clone());
         self.control.active_bank = bank.hash;
+        self.dispatch = Default::default();
         self.control.pending_bank = None;
         self.control.update.available = None;
         self.control.update.error = None;
@@ -1170,10 +1259,12 @@ impl Manager {
             .validate(&bank.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>())
             .map_err(fault)?;
         let data = banks::read(host, &bank).await?;
-        banks::validate(&mut self.engine, &data)?;
+        banks::inspect_download(data).await?;
         if target != self.control.active_bank {
+            self.control.update = Update::default();
             self.control.previous_bank = Some(self.control.active_bank.clone());
             self.control.active_bank = target;
+            self.dispatch = Default::default();
             self.save(host).await?;
         }
         Ok(())
@@ -1222,6 +1313,80 @@ impl Manager {
         }
         Ok(())
     }
+    /// A manual move is independent of the two configured automation targets.
+    /// The manager lock prevents a new probe/action starting during the write.
+    pub async fn move_selected_accounts(
+        &self,
+        host: &HostClient,
+        ids: &[String],
+        group: &str,
+    ) -> Result<Value, PluginFault> {
+        let valid_id = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        if !(1..=1000).contains(&ids.len())
+            || ids.iter().any(|id| !valid_id(id))
+            || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
+        {
+            return Err(fault("请选择 1–1000 个有效且不重复的账户"));
+        }
+        if !valid_id(group) || !host::groups(host).await?.iter().any(|g| g.id == group) {
+            return Err(fault("目标分组不存在，请重新选择"));
+        }
+        let busy: BTreeSet<_> = self
+            .jobs
+            .iter()
+            .filter(|(j, _)| j.active() || j.actions_pending())
+            .map(|(j, _)| &j.account_id)
+            .collect();
+        let at_target = |a: &Account| a.groups.len() == 1 && a.groups[0].id == group;
+        let mut pending = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut skipped = Vec::new();
+        let before = Cycle::default();
+        let directory = before.get(host, &self.accounts).await?;
+        for id in ids {
+            match directory.get(id) {
+                Some(a) if a.enabled && a.supported && !busy.contains(id) => {
+                    if at_target(a) {
+                        unchanged.push(id)
+                    } else {
+                        pending.push(id)
+                    }
+                }
+                _ => skipped.push(id),
+            }
+        }
+        let mut moved = Vec::new();
+        let mut unverified = Vec::new();
+        if !pending.is_empty() {
+            host::admin(
+                host,
+                "POST",
+                "/api/admin/accounts/batch-update",
+                Some(json!({"accountIds":pending,"groupIds":[group]})),
+            )
+            .await?;
+            // Never verify against an in-flight read started before the mutation.
+            // Read pages rather than making one detail RPC per selected account.
+            let after = Cycle::default();
+            let fresh = after.get(host, &Pages::default()).await;
+            for id in pending {
+                if fresh
+                    .as_ref()
+                    .is_ok_and(|d| d.get(id).is_some_and(at_target))
+                {
+                    moved.push(id);
+                } else {
+                    unverified.push(id);
+                }
+            }
+        }
+        Ok(json!({"moved":moved,"unchanged":unchanged,"skipped":skipped,"unverified":unverified}))
+    }
+
     /// Replaces account group memberships without changing scheduling.
     pub async fn move_account_group(
         &mut self,
@@ -1289,6 +1454,28 @@ impl Manager {
             return Err(fault("账户身份已变化，调度操作已终止"));
         }
         Ok(a.enabled)
+    }
+    // Called only for automatic actions while holding the manager lock. A
+    // switch back to the original mode must not revive an earlier action.
+    async fn retire_old_actions(
+        &mut self,
+        host: &HostClient,
+        i: usize,
+    ) -> Result<bool, PluginFault> {
+        let job = &mut self.jobs[i].0;
+        if job.mode_revision == self.control.mode_revision {
+            return Ok(false);
+        }
+        for state in [&mut job.disable_state, &mut job.group_state] {
+            if state == "pending" {
+                *state = "cancelled".into();
+            }
+        }
+        job.action_message();
+        job.message
+            .push_str("。临时暂停模式已切换，跳过旧模式下待执行的账户操作");
+        self.save_job(host, i).await?;
+        Ok(true)
     }
     pub async fn disable(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
         self.disable_before(host, i, None).await
@@ -1669,6 +1856,9 @@ impl Runner<'_> {
                 if self.remaining() < std::time::Duration::from_secs(6) {
                     break;
                 }
+                if self.retire_old_actions(host, i).await? {
+                    continue;
+                }
                 let deadline = self.deadline.map(|d| d - Duration::from_millis(500));
                 self.disable_before(host, i, deadline).await?;
                 continue;
@@ -1681,6 +1871,9 @@ impl Runner<'_> {
                 if self.remaining() < std::time::Duration::from_secs(6) {
                     break;
                 }
+                if self.retire_old_actions(host, i).await? {
+                    continue;
+                }
                 let deadline = self.deadline.map(|d| d - Duration::from_millis(500));
                 self.move_group_before(host, i, deadline).await?;
                 continue;
@@ -1692,6 +1885,7 @@ impl Runner<'_> {
             if let Some(i) = self.jobs.iter().position(|(j, _)| {
                 j.source == "error_code"
                     && j.status == "queued"
+                    && j.mode_revision == self.control.mode_revision
                     && !j.config.trigger_pending_group_id.is_empty()
                     && !j.trigger_group_verified
             }) {
@@ -1768,40 +1962,60 @@ impl Runner<'_> {
         ready: Vec<usize>,
         visited: &mut BTreeSet<String>,
     ) -> Result<bool, PluginFault> {
-        let limit = self.concurrency().min(ready.len());
-        let reserve = self.effective_reserve(Manager::finish_reserve(limit));
+        let ceiling = self.control.config.max_concurrency as usize;
+        let max_wave = if self.control.config.fast_mode {
+            ceiling
+        } else {
+            ceiling.min(ready.len())
+        };
+        let reserve = self.effective_reserve(Manager::finish_reserve(max_wave));
         let mut candidates = ready
             .into_iter()
             .map(|i| self.jobs[i].0.id.clone())
-            .collect::<Vec<_>>()
-            .into_iter()
-            .peekable();
+            .collect::<std::collections::VecDeque<_>>();
+        let mut considered: BTreeSet<_> = candidates.iter().cloned().collect();
         let mut pending = BTreeMap::new();
         let mut probes = JoinSet::new();
         let mut recovering = 0usize;
-        let recovery_limit = self.control.config.protection.concurrency as usize;
         let mut deferred = false;
         loop {
+            let fast = self.control.config.fast_mode;
+            let limit = self.concurrency().min(max_wave);
+            let recovery_limit = if fast {
+                limit
+            } else {
+                self.control.config.protection.concurrency as usize
+            };
             while probes.len() < limit && !deferred && self.remaining() >= Duration::from_secs(6) {
-                let Some(id) = candidates.peek() else {
+                let Some(id) = candidates.front() else {
                     break;
                 };
                 let Ok(i) = self.index(id) else {
-                    candidates.next();
+                    candidates.pop_front();
                     continue;
                 };
                 if !self.jobs[i].0.active() {
-                    candidates.next();
+                    candidates.pop_front();
                     continue;
                 }
                 // Only the outer loop consumes already persisted results.
                 if self.jobs[i].0.pending_outcome.is_some()
                     || self.jobs[i].0.round_ready()
-                    || self.jobs.iter().any(|(j, _)| j.actions_pending())
+                    || (!fast && self.jobs.iter().any(|(j, _)| j.actions_pending()))
                 {
                     break;
                 }
-                candidates.next();
+                candidates.pop_front();
+                // Protected results are committed by save_job immediately. In fast mode
+                // unrelated legacy group/disable operations need not drain the pool.
+                if fast
+                    && self.jobs.iter().any(|(j, _)| {
+                        j.account_id == self.jobs[i].0.account_id
+                            && (j.actions_pending() || j.pending_probe)
+                    })
+                {
+                    continue;
+                }
                 // Skipped indices remain unvisited for the next wave.
                 let recovery = self.jobs[i].0.source == "recovery";
                 if recovery && recovering >= recovery_limit {
@@ -1828,7 +2042,51 @@ impl Runner<'_> {
                 }
             }
             let mut received = vec![];
-            let mut next = self.unlocked(probes.join_next()).await;
+            // A second submit cannot obtain the single runner permit. Wake this
+            // runner instead of parking the entire new batch behind a slow tail.
+            let can_refill = fast
+                && !deferred
+                && !probes.is_empty()
+                && probes.len() < limit
+                && candidates.is_empty()
+                && self.remaining() >= Duration::from_secs(6);
+            let mut next = if can_refill {
+                // A submit may already have notified us while the pool was full.
+                // Only append unseen queued jobs; never replay an existing receipt.
+                for (j, _) in &self.jobs {
+                    if j.status == "queued"
+                        && j.next_at <= now()
+                        && j.source != "error_code"
+                        && !visited.contains(&j.id)
+                        && considered.insert(j.id.clone())
+                    {
+                        candidates.push_back(j.id.clone());
+                    }
+                }
+                if !candidates.is_empty() {
+                    continue;
+                }
+                let progress = self.progress.clone();
+                let wait = self.remaining();
+                let event = self
+                    .unlocked(async {
+                        tokio::select! {
+                            biased;
+                            result = probes.join_next() => Some(result),
+                            () = progress.wait_for_queue_change(wait) => None,
+                        }
+                    })
+                    .await;
+                if !self.loaded || self.reload_required.load(Ordering::SeqCst) {
+                    return Err(fault("状态需要重新载入"));
+                }
+                let Some(result) = event else {
+                    continue;
+                };
+                result
+            } else {
+                self.unlocked(probes.join_next()).await
+            };
             while let Some(completed) = next {
                 let (id, outcome) = completed.map_err(|_| fault("探针任务异常退出"))?;
                 let index = self
@@ -2151,7 +2409,7 @@ impl Manager {
             .unwrap_or_default()
     }
     fn concurrency(&self) -> usize {
-        self.control.config.max_concurrency.max(1) as usize
+        self.dispatch.limit(&self.control.config)
     }
     /// Leave room at the end of the callback to persist every result in a
     /// parallel wave before the host cancels the maintenance RPC. Larger waves
@@ -2168,7 +2426,7 @@ impl Manager {
     }
     fn ready_queue(&self, visited: &BTreeSet<String>) -> Vec<usize> {
         // Alternate sources within a pass. Stable ties keep submission order.
-        let mut queue: Vec<(usize, (u8, u8, u8))> = self
+        let mut queue: Vec<_> = self
             .jobs
             .iter()
             .enumerate()
@@ -2182,6 +2440,7 @@ impl Manager {
                 (
                     i,
                     (
+                        self.control.config.fast_mode && j.waiting_for_retry(),
                         u8::from(j.samples.is_empty() && j.pending_outcome.is_none()),
                         u8::from(self.last_job_source.as_deref() == Some(j.source.as_str())),
                         u8::from(j.status != "running"),
@@ -2197,7 +2456,7 @@ impl Runner<'_> {
     /// Grades the stored sample of one job. Probes never run here: a job
     /// reaches this method only with a validated sample ready for scoring.
     async fn score_ready(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
-        if !self.jobs[i].0.round_ready() {
+        if self.jobs[i].0.is_candy() || !self.jobs[i].0.round_ready() {
             return Ok(());
         }
         // Scoring starts only when the callback still holds a safe share of
@@ -2249,13 +2508,27 @@ impl Runner<'_> {
                 return Ok(()); // The validated sample is already persisted.
             }
         };
+        let verdict = self.jobs[i].0.classify(&score);
+        self.complete_round(i, verdict, Some(score), None);
+        self.save_probe_job(host, i).await
+    }
+}
+impl Manager {
+    /// Both modes share the existing schedule, group and protection transitions.
+    fn complete_round(
+        &mut self,
+        i: usize,
+        verdict: &str,
+        score: Option<Score>,
+        answer: Option<u32>,
+    ) {
         let j = &mut self.jobs[i].0;
-        let score_unranked = score.results.is_empty();
-        let verdict = j.classify(&score);
+        let score_unranked = score.as_ref().is_some_and(|s| s.results.is_empty());
         j.rounds.push(Round {
             number: j.rounds.len() as u32 + 1,
             verdict: verdict.into(),
-            score: Some(score),
+            score,
+            answer,
             finished_at: now(),
         });
         j.samples.clear();
@@ -2320,10 +2593,8 @@ impl Runner<'_> {
             self.progress
                 .phase(&job_id, "waiting_retest", json!({"nextAt":at}));
         }
-        self.save_probe_job(host, i).await
     }
-}
-impl Manager {
+
     /// Prepares one account for a model probe and returns the request task.
     /// `Ok(None)` means nothing will be sent this callback: the request was
     /// cancelled, had been interrupted before, or must not start inside a
@@ -2358,7 +2629,11 @@ impl Manager {
         {
             return Err(fault("暂停已解除、到期或版本已变化，不再复检"));
         }
-        if self.jobs[i].0.status == "queued" {
+        // For candy there is no detector IO between validation and dispatch.
+        // Persist the challenge together with pending_probe before any model IO.
+        let compact = self.control.config.fast_mode && self.jobs[i].0.is_candy();
+        let queued = self.jobs[i].0.status == "queued";
+        if queued {
             let ident = self.check_identity(host, i).await?;
             if self.jobs[i].0.source == "recovery"
                 && !self
@@ -2368,21 +2643,31 @@ impl Manager {
             {
                 return Err(fault("账户身份已变化，停止自动恢复"));
             }
-            let bank = self.active_bank();
             self.jobs[i].0.identity = Some(ident);
-            self.jobs[i].0.bank_hash = Some(bank.hash);
-            self.jobs[i].0.bank_commit = Some(bank.commit);
+            if !self.jobs[i].0.is_candy() {
+                let bank = self.active_bank();
+                self.jobs[i].0.bank_hash = Some(bank.hash);
+                self.jobs[i].0.bank_commit = Some(bank.commit);
+            }
             self.jobs[i].0.status = "running".into();
             self.jobs[i].0.message = "准备第一轮挑战".into();
-            self.save_job(host, i).await?;
+            if !compact {
+                self.save_job(host, i).await?;
+            }
         }
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
                 .phase(&self.jobs[i].0.id, "preparing", json!({}));
-            self.jobs[i].0.challenges =
-                crate::engine::challenges(self.jobs[i].0.config.challenges_per_round)?;
-            self.prepare_score(host, i).await?;
-            self.save_job(host, i).await?;
+            if self.jobs[i].0.is_candy() {
+                self.jobs[i].0.challenges = vec![crate::engine::candy_challenge()];
+            } else {
+                self.jobs[i].0.challenges =
+                    crate::engine::challenges(self.jobs[i].0.config.challenges_per_round)?;
+                self.prepare_score(host, i).await?;
+            }
+            if !compact {
+                self.save_job(host, i).await?;
+            }
         }
         // 每一波都比较扣除收尾后的实际窗口，顺延不消耗采样尝试。
         let request_window = self.request_window.saturating_sub(reserve);
@@ -2402,7 +2687,9 @@ impl Manager {
             return Ok(None);
         }
         let challenge = self.jobs[i].0.challenges[self.jobs[i].0.samples.len()].clone();
-        self.check_identity(host, i).await?;
+        if !compact || !queued {
+            self.check_identity(host, i).await?;
+        }
         self.jobs[i].0.pending_probe = true;
         self.jobs[i].0.round_attempts += 1;
         self.jobs[i].0.message = format!("第{}轮，正在检测", self.jobs[i].0.rounds.len() + 1);
@@ -2494,6 +2781,7 @@ impl Manager {
         }
         let j = &self.jobs[i].0;
         if outcome.attempt != j.round_attempts
+            || j.is_candy() != (outcome.challenge_id == crate::engine::CANDY_ID)
             || j.challenges.get(j.samples.len()).is_none_or(|c| {
                 c.id != outcome.challenge_id || c.expected_count != outcome.expected_count
             })
@@ -2506,7 +2794,20 @@ impl Manager {
         }
         self.progress
             .phase(&self.jobs[i].0.id, "validating", json!({}));
-        let (numbers, error) = if let Some(text) = &outcome.text {
+        let mut answer = None;
+        let (numbers, error) = if let Some(text) = &outcome.text
+            && j.is_candy()
+        {
+            if !outcome.diagnostics.partial && outcome.diagnostics.kind == "completed" {
+                answer = crate::engine::candy_answer(text);
+            }
+            (
+                None,
+                answer
+                    .is_none()
+                    .then(|| "糖果题未返回完整的单个数字".to_owned()),
+            )
+        } else if let Some(text) = &outcome.text {
             match crate::engine::sample(text, outcome.expected_count, outcome.diagnostics.partial) {
                 Ok(numbers) => (Some(numbers), None),
                 Err(error) => (
@@ -2521,9 +2822,21 @@ impl Manager {
         } else {
             (None, outcome.error)
         };
+        let live = &self.control.config;
+        self.dispatch
+            .observe(live, &outcome.diagnostics, error.is_none(), now());
+        self.progress.set_dispatch_limit(self.concurrency());
         let j = &mut self.jobs[i].0;
-        // 请求拒绝也遵循用户配置的重试预算；本地无法持久化的回答仍直接终止。
-        let permanent = outcome.permanent && outcome.diagnostics.kind != "request_rejected";
+        let fast = j.config.fast_mode;
+        let retry_limit = j.retry_limit();
+        let delay = if fast {
+            crate::fast::retry_ms(&outcome.diagnostics, j.config.retry_delay_seconds, &j.id)
+        } else {
+            u64::from(j.config.retry_delay_seconds) * 1000
+        };
+        // Fast mode terminates a definite rejection; transport failures are never wrong answers.
+        let permanent =
+            outcome.permanent && (fast || outcome.diagnostics.kind != "request_rejected");
         j.pending_probe = false;
         j.pending_outcome = None;
         j.attempts.push(Attempt {
@@ -2533,7 +2846,12 @@ impl Manager {
             diagnostics: Some(outcome.diagnostics),
         });
         let sampled;
-        if let Some(numbers) = numbers {
+        if let Some(answer) = answer {
+            // Atomically persist the attempt and round without any fingerprint sampling.
+            let verdict = j.confirm(answer != crate::engine::CANDY_ANSWER);
+            self.complete_round(i, verdict, None, Some(answer));
+            sampled = false;
+        } else if let Some(numbers) = numbers {
             j.samples.push(Sample {
                 numbers,
                 expected_count: outcome.expected_count,
@@ -2564,7 +2882,7 @@ impl Manager {
             }
             .into();
             sampled = true;
-        } else if permanent || j.round_attempts > j.config.failure_retries {
+        } else if permanent || j.round_attempts > retry_limit {
             j.finish(
                 "failed",
                 "inconclusive",
@@ -2588,9 +2906,9 @@ impl Manager {
                 "{}；等待重试（{}/{}）",
                 error.unwrap_or_default(),
                 j.round_attempts,
-                j.config.failure_retries
+                retry_limit
             );
-            j.next_at = now() + u64::from(j.config.retry_delay_seconds) * 1000;
+            j.next_at = now().saturating_add(delay);
             self.progress
                 .phase(&j.id, "waiting_retry", json!({"nextAt":j.next_at}));
             sampled = false;

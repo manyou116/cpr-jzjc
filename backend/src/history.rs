@@ -18,6 +18,15 @@ fn key(n: usize) -> String {
     format!("index-{n:02}")
 }
 
+// The original job remains intact. Never expose a historical cache hit as a
+// completed measurement, including rows loaded from the persisted brief index.
+fn mark_legacy(row: &mut Value) {
+    if row["cachedAt"].is_u64() {
+        row["verdict"] = json!("not_measured");
+        row["message"] = json!("旧版复用记录，未发起模型请求");
+    }
+}
+
 pub fn summary(j: &Job) -> Value {
     let failure = j
         .attempts
@@ -26,7 +35,29 @@ pub fn summary(j: &Job) -> Value {
         .and_then(|d| d.failure.as_ref())
         .filter(|_| j.status == "failed" || j.waiting_for_retry());
     let score = j.rounds.last().and_then(|r| r.score.as_ref());
-    json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.config.failure_retries.saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"protectionAction":j.protection_action,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure})
+    let mut summary = json!({"id":j.id,"accountId":j.account_id,"accountName":j.account_name,"source":j.source,"status":j.status,"verdict":j.verdict,"message":j.message,"createdAt":j.created_at,"finishedAt":j.finished_at,"roundCount":j.rounds.len(),"sampleCount":j.samples.len(),"consecutive":j.consecutive,"roundAttempts":j.round_attempts,"attemptLimit":j.retry_limit().saturating_add(1),"attemptCount":j.attempts.len(),"nextAt":j.next_at,"prediction":score.map(|s|&s.prediction),"probability":score.and_then(|s|s.probability),"bankHash":j.bank_hash,"protectionAction":j.protection_action,"disableState":j.disable_state,"groupState":j.group_state,"triggerGroupVerified":j.trigger_group_verified,"triggerCode":j.trigger.as_ref().map(|t|&t.code),"failure":failure});
+    // Exclude queue time, backoff and scoring. Incomplete diagnostics are not zero.
+    if !j.active()
+        && !j.attempts.is_empty()
+        && j.cached_at.is_none()
+        && let Some(ms) = j.attempts.iter().try_fold(0_u64, |sum, a| {
+            sum.checked_add(a.diagnostics.as_ref()?.elapsed_ms)
+        })
+    {
+        summary["requestMs"] = json!(ms);
+    }
+    if j.pending_probe {
+        summary["inFlight"] = json!(true);
+    }
+    if let Some(at) = j.cached_at {
+        summary["cachedAt"] = json!(at);
+        mark_legacy(&mut summary);
+    }
+    if j.config.probe_mode == crate::domain::ProbeMode::Candy {
+        summary["probeMode"] = json!(j.config.probe_mode);
+        summary["answer"] = json!(j.rounds.last().and_then(|r| r.answer));
+    }
+    summary
 }
 pub fn report(j: &Job) -> Value {
     let mut value = serde_json::to_value(j).unwrap();
@@ -34,6 +65,7 @@ pub fn report(j: &Job) -> Value {
     for key in ["samples", "challenges", "pendingOutcome"] {
         obj.remove(key);
     }
+    mark_legacy(&mut value);
     value
 }
 pub fn immutable(j: &Job) -> bool {
@@ -90,7 +122,8 @@ impl History {
                 self.dirty.insert(n);
                 continue;
             };
-            for (id, item) in rows {
+            for (id, mut item) in rows {
+                mark_legacy(&mut item.row);
                 if wanted.contains(id.as_str()) && item.valid(&id) && page(&id) == n {
                     self.items.insert(id, item);
                 } else {

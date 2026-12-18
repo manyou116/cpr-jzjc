@@ -45,6 +45,40 @@ impl Engine {
     }
 }
 
+pub const CANDY_ID: &str = "candy-v1";
+
+pub const CANDY_ANSWER: u32 = 21;
+
+/// An explanation, a prefix of a truncated stream or a list is not a wrong answer.
+pub fn candy_answer(text: &str) -> Option<u32> {
+    let value = text.trim();
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+pub fn candy_challenge() -> Challenge {
+    Challenge {
+        id: CANDY_ID.into(),
+        expected_count: 1,
+        prompt: "一个黑色袋子里有三种口味的糖果，每种糖果有两种形状，
+可以通过手感选择形状，但无法辨别口味。
+
+数量如下：
+
+          苹果味  桃子味  西瓜味
+圆形         7      9      8
+五角星形     7      6      4
+
+需要提前决定取出的糖果总数，最少取出多少颗糖果，
+才能保证同时拥有形状不同的苹果味和桃子味糖果？
+
+禁止使用工具，只输出最终数字。"
+            .into(),
+    }
+}
+
 /// Upstream challenges: random prompts asking for 292–332 distinct-length answers.
 pub fn challenges(count: u32) -> Result<Vec<Challenge>, PluginFault> {
     lmfpd::generate_challenges(count as usize)

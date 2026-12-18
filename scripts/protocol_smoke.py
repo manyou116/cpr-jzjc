@@ -233,9 +233,10 @@ class Host:
                 page=int(q['currentPage'][0]);size=int(q['pageSize'][0])
                 data={'items':self.error_logs[(page-1)*size:page*size],'currentPage':page,'pageSize':size,'total':len(self.error_logs)}
             elif '/accounts/batch-update' in uri:
-                update=json.loads(body);assert update['accountIds']==['acct-test'];self.updates.append(update)
+                update=json.loads(body);ids=update['accountIds'];self.updates.append(update)
+                assert ids and len(ids)==len(set(ids)) and set(ids)<={'acct-test',*[a['id'] for a in self.additional_accounts]}
                 if 'enabled' in update:
-                    assert set(update)=={'accountIds','enabled'} and update['enabled'] is False
+                    assert ids==['acct-test'] and set(update)=={'accountIds','enabled'} and update['enabled'] is False
                     if self.fail_disable:raise SimulatedFault('permission denied')
                     self.enabled=False;self.disable_calls+=1
                 elif 'groupIds' in update:
@@ -243,7 +244,10 @@ class Host:
                     assert all(any(g['id']==i for g in self.groups) for i in update['groupIds'])
                     if self.fail_move:raise SimulatedFault('permission denied')
                     self.move_calls+=1
-                    if not self.ignore_move:self.memberships=update['groupIds']
+                    if not self.ignore_move:
+                        if 'acct-test' in ids:self.memberships=update['groupIds']
+                        for a in self.additional_accounts:
+                            if a['id'] in ids:a['groups']=[g for g in self.groups if g['id'] in update['groupIds']]
                 else:raise AssertionError(update)
                 data={}
             elif uri.startswith('/api/admin/account-groups/options?'):
@@ -288,10 +292,16 @@ class Host:
             if self.fail_download:raise SimulatedFault('network unavailable')
             assert url.startswith(('https://lm.ikale.io/data/','https://cdn.jsdmirror.com/npm/lmfpd-data@latest/')),url
             version=hashlib.sha256(self.detector).hexdigest()
+            # A single zstd frame may span several 4 MiB HTTP files. The
+            # reference fixture is deliberately uncompressed inside its frame.
+            if getattr(self,'frame_version',None)!=version:
+                frame=zstd(self.detector);size=4*1024*1024
+                self.frame_parts={f'shared_detector.bin.{version[:16]}.{n//size}.zst':frame[n:n+size] for n in range(0,len(frame),size)}
+                self.frame_version=version
             if url.endswith('/bundle.json'):
-                bundle=json.loads(self.bank);bundle['files']={'shared_detector.bin':{'parts':[f'shared_detector.bin.{version[:16]}.0.zst'],'bytes':len(self.detector),'sha256':version}}
+                bundle=json.loads(self.bank);bundle['files']={'shared_detector.bin':{'parts':list(self.frame_parts),'bytes':sum(map(len,self.frame_parts.values())),'sha256':version}}
                 data=raw(bundle)
-            elif url.endswith(f'/chunks/shared_detector.bin.{version[:16]}.0.zst'):data=zstd(self.detector)
+            elif '/chunks/' in url:data=self.frame_parts[url.rsplit('/',1)[-1]]
             else:raise AssertionError(url)
             response={'status':200,'headers':[],'stream':self.stream(data)}
             if self.protocol_version >= 5:response.update(http_version='HTTP/1.1',trailers=[])
@@ -441,6 +451,76 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),1)
         self.assertEqual(self.host.request('api/report?id='+current)['status'],'completed')
         self.assertEqual(self.host.request('api/report?id='+new)['status'],'cancelled')
+
+    def test_mode_switch_queued_and_new_job(self):
+        self.confirmed_config(autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded')
+        old=self.submit()
+        self.config(autoDisable=False,autoMoveGroup=False,protection={'enabled':True})
+        self.assertEqual(self.host.request('api/report?id='+old)['status'],'queued')
+        self.host.tick()
+        report=self.host.request('api/report?id='+old)
+        self.assertEqual((report['verdict'],report['disableState'],report['groupState']),('degraded','cancelled','cancelled'))
+        self.assertTrue(report['config']['autoDisable'])
+        self.assertFalse(self.host.updates)
+        self.assertFalse(self.host.request('api/protection')['protections'])
+        fresh=self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='after-switch'))['submitted'][0]
+        self.host.tick()
+        self.assertEqual(self.lease()['lastJobId'],fresh)
+        self.assertEqual(len(self.host.executions),2)
+        self.assertFalse(self.host.updates)
+
+    def test_mode_switch_in_flight_and_stale_editor(self):
+        self.confirmed_config(autoDisable=True)
+        old=self.submit();original=self.host.callback;seen=[]
+        before=self.host.request('api/bootstrap')
+        def switch(method,params,body):
+            if method=='host.model.stream_read' and not seen:
+                seen.append(True)
+                self.config(autoDisable=False,protection={'enabled':True})
+                self.host.request('api/config',{'config':before['config'],'revision':before['configRevision']},ok=False)
+            return original(method,params,body)
+        self.host.callback=switch;self.host.tick()
+        report=self.host.request('api/report?id='+old)
+        self.assertEqual((report['status'],report['verdict'],report['disableState']),('completed','degraded','cancelled'))
+        self.assertEqual(len(self.host.executions),1);self.assertTrue(seen)
+        self.assertTrue(self.host.request('api/bootstrap')['config']['protection']['enabled'])
+        self.assertFalse(self.host.updates)
+
+    def test_mode_switch_round_trip_restart_and_pending_actions(self):
+        self.confirmed_config(autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded')
+        old=self.submit()
+        # Simulate a v2.1.28 task committed immediately before dispatching the two actions.
+        stored=self.host.state['jobs',old]['value']
+        stored.pop('modeRevision',None)
+        stored.update(status='completed',verdict='degraded',disableState='pending',groupState='pending',finishedAt=int(time.time()*1000))
+        self.restart_lease()
+        self.config(autoDisable=False,autoMoveGroup=False,protection={'enabled':True})
+        self.config(protection={'enabled':False},autoDisable=True,autoMoveGroup=True,targetGroupId='group-degraded')
+        self.restart_lease();self.host.tick()
+        report=self.host.request('api/report?id='+old)
+        self.assertEqual((report['disableState'],report['groupState']),('cancelled','cancelled'))
+        self.assertFalse(self.host.executions);self.assertFalse(self.host.updates)
+        self.host.request('api/submit',dict(accountIds=['acct-test'],requestId='new-legacy'))
+        self.host.tick();self.assertEqual((self.host.disable_calls,self.host.move_calls),(1,1))
+
+    def test_mode_switch_skips_pre_move_and_rejection_disable(self):
+        self.config(triggerPendingGroupId='group-degraded',requestRejectedAction='disable',failureRetries=0)
+        old=self.submit();stored=self.host.state['jobs',old]['value'];stored['source']='error_code'
+        self.restart_lease();self.config(triggerPendingGroupId='',requestRejectedAction='continue',protection={'enabled':True})
+        self.host.fail_model=True;self.host.tick()
+        report=self.host.request('api/report?id='+old)
+        self.assertFalse(report['triggerGroupVerified']);self.assertEqual(report['status'],'failed')
+        self.assertFalse(self.host.updates);self.assertEqual(len(self.host.executions),1)
+
+    def test_mode_switch_off_preserves_lease_during_recheck(self):
+        self.confirmed_config(protection={'enabled':True})
+        self.submit();self.host.tick();lease=self.lease()
+        recovery=self.host.request('api/protection/recheck',dict(accountIds=['acct-test'],requestId='recheck'))['submitted'][0]
+        self.config(protection={'enabled':False},autoDisable=True)
+        self.host.tick()
+        self.assertEqual(self.host.request('api/report?id='+recovery)['protectionAction'],'stale')
+        self.assertEqual(self.lease(),lease);self.assertFalse(self.host.updates)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
 
     def test_protection_optional_host_callback(self):
         self.confirmed_config(protection={'enabled':True})
@@ -1525,14 +1605,20 @@ class Integration(unittest.TestCase):
         active=self.host.request('api/banks/apply',{})['active']
         self.assertEqual(active['hash'],second)
         self.assertGreater(active['chunks'],40)
-        records={k:r['value'] for (ns,k),r in self.host.state.items() if ns=='banks'}
-        limits=next(s for s in json.loads((ROOT/'plugin.json').read_bytes())['state'] if s['namespace']=='banks')
-        for version in (first,second):
-            self.assertGreater(sum(len(v) for k,v in records.items() if k.startswith(version+'-')),40*180000)
-        self.assertLessEqual(len(records),limits['maximumRecords'])
-        self.assertLessEqual(sum(len(raw(v)) for v in records.values()),limits['maximumBytes'])
-
-        candidate(525000)
+        limits={s['namespace']:s for s in json.loads((ROOT/'plugin.json').read_bytes())['state']}
+        for namespace in ['banks','bankspill']:
+            records={k:r['value'] for (ns,k),r in self.host.state.items() if ns==namespace}
+            for version in (first,second):
+                self.assertTrue(any(k.startswith(version+'-') for k in records))
+            self.assertLessEqual(len(records),limits[namespace]['maximumRecords'])
+            self.assertLessEqual(sum(len(raw(v)) for v in records.values()),limits[namespace]['maximumBytes'])
+            self.assertTrue(all(len(raw(v))<=limits[namespace]['maximumValueBytes'] for v in records.values()))
+        # Turn the unused reference prefix into incompressible bytes, and pad
+        # the planes just below the raw size limit to exercise encoded overflow.
+        unused=sum(row['n'] for row in header.pop('rerank'))
+        self.assertEqual(header['response_counts']['$f32'],unused)
+        planes=b''.join(hashlib.shake_256(b'noise'+bytes([i])).digest(unused)+planes[i*width+unused:(i+1)*width] for i in range(4))
+        candidate(1100000)
         failed=self.host.request('api/banks/apply',{},ok=False)
         self.assertIn('超过存储预算',failed['error']['message'])
         banks=self.host.request('api/bootstrap')['banks']
@@ -1540,11 +1626,85 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],first)
         self.assertEqual(self.host.request('api/banks/rollback',{})['active']['hash'],second)
 
+    def test_bank_same_detector_and_stale_mirror(self):
+        current=self.host.request('api/bootstrap')['banks']['active']
+        unchanged=self.host.request('api/banks/check',{})['update']
+        self.assertIsNone(unchanged['error']);self.assertIsNone(unchanged['available'])
+        mutate_bank(self.host,built_at='2026-01-01T00:00:00Z')
+        stale=self.host.request('api/banks/check',{})
+        self.assertIn('早于',stale['update']['error']);self.assertIsNone(stale['update']['available'])
+        self.assertEqual(stale['active'],current)
+
+    def test_bank_incomplete_overflow_write_recovers(self):
+        current=self.host.request('api/bootstrap')['banks']['active']
+        mutate_bank(self.host,built_at='2027-01-01T00:00:00Z')
+        self.host.request('api/banks/check',{})
+        self.host.fail_put=lambda key,value:key[0]=='bankspill'
+        self.host.request('api/banks/apply',{},ok=False)
+        self.assertTrue(any(ns=='banks' for ns,_ in self.host.state))
+        self.host.fail_put=None;self.restart_lease()
+        self.assertEqual(self.host.request('api/bootstrap')['banks']['active'],current)
+        self.assertFalse(any(ns in {'banks','bankspill'} for ns,_ in self.host.state))
+
+    def test_bad_rerank_reference_is_not_applied(self):
+        header,planes=split_detector(self.host.detector)
+        header['rerank'][0]['n']-=1
+        self.host.detector=join_detector(header,planes)
+        result=self.host.request('api/banks/check',{})
+        self.assertIsNotNone(result['update']['error']);self.assertIsNone(result['update']['available'])
+        self.assertEqual(result['active']['hash'],result['builtin']['hash'])
+
     def test_rejects_incompatible_bank_and_rule_conflict(self):
         self.config();old=self.host.request('api/bootstrap')['banks']['active']['hash'];b=json.loads(self.host.bank);b['schema']='unknown';self.host.bank=raw(b)
         failed=self.host.request('api/banks/check',{});self.assertIsNotNone(failed['update']['error']);self.assertEqual(failed['active']['hash'],old)
         self.host.bank=(LMFPD/"bundle.json").read_bytes();mutate_bank(self.host,rename=('gpt-5.6-luna','gpt-5.6-luna-renamed'));self.host.request('api/banks/check',{})
         conflict=self.host.request('api/banks/apply',{},ok=False);self.assertIn('gpt-5.6-luna',conflict['error']['message']);self.assertEqual(self.host.request('api/bootstrap')['banks']['active']['hash'],old)
+    def test_batch_move_arbitrary_group_once_across_pages(self):
+        ids=self.pool(429)
+        target={'id':'group-new','name':'新建空组'}
+        self.host.groups.append(target)
+        self.assertIn(target,self.host.request('api/groups')['groups'])
+        self.host.memberships=['group-test','group-new']
+        self.host.additional_accounts[0]['groups']=[target]
+        selected=[ids[0],ids[1],ids[120],ids[428]]
+        body={'accountIds':selected,'groupId':target['id']}
+        result=self.host.request('api/move-group',body)
+        changed=[ids[0],ids[120],ids[428]]
+        self.assertEqual(result,{'moved':changed,'unchanged':[ids[1]],'skipped':[],'unverified':[]})
+        self.assertEqual(self.host.updates,[{'accountIds':changed,'groupIds':['group-new']}])
+        self.assertEqual(self.host.memberships,['group-new'])
+        self.assertEqual(self.host.additional_accounts[1]['groups'],[])
+        self.assertEqual(self.host.request('api/move-group',body)['unchanged'],selected)
+        self.assertEqual(self.host.move_calls,1);self.assertEqual(self.host.executions,[])
+
+    def test_batch_move_validation_and_skips(self):
+        ids=self.pool(5)
+        self.host.additional_accounts[0]['enabled']=False
+        self.host.additional_accounts[1]['provider']='other'
+        self.config();self.submit()
+        for invalid in ([],[''],['acct-test','acct-test'],['x'*129],[str(i) for i in range(1001)]):
+            self.host.request('api/move-group',{'accountIds':invalid,'groupId':'group-test'},ok=False)
+        self.host.request('api/move-group',{'accountIds':ids,'groupId':'deleted'},ok=False)
+        self.assertEqual(self.host.updates,[])
+        result=self.host.request('api/move-group',{'accountIds':ids+['absent'],'groupId':'group-degraded'})
+        self.assertEqual(result['skipped'],ids[:3]+['absent'])
+        self.assertEqual(result['moved'],ids[3:])
+        self.assertEqual(self.host.updates,[{'accountIds':ids[3:],'groupIds':['group-degraded']}])
+        self.assertEqual(self.host.executions,[])
+
+    def test_batch_move_protection_and_readback(self):
+        self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick()
+        lease=self.lease();body={'accountIds':['acct-test'],'groupId':'group-degraded'}
+        self.host.fail_move=True
+        self.host.request('api/move-group',body,ok=False)
+        self.host.fail_move=False;self.host.ignore_move=True
+        result=self.host.request('api/move-group',body)
+        self.assertEqual(result['unverified'],['acct-test']);self.assertEqual(result['moved'],[])
+        self.host.ignore_move=False
+        self.assertEqual(self.host.request('api/move-group',body)['moved'],['acct-test'])
+        self.assertEqual(self.lease(),lease);self.assertEqual(self.host.disable_calls,0)
+        self.assertEqual(self.schedule_decision()['exclude_account_ids'],['acct-test'])
+
     def test_move_normal_replaces_groups_without_touching_scheduling(self):
         self.host.request('api/move-normal',{'accountId':'acct-test'},ok=False)  # no normal group configured
         b=self.host.request('api/bootstrap');c=b['config'];c.update(keyId='key-test',normalGroupId='missing-group')
@@ -1592,6 +1752,223 @@ class Integration(unittest.TestCase):
     def test_identity_change_stops_samples(self):
         self.config(autoDisable=True,lowConfidencePercent=100,degradedPercent=100);identity=self.submit();self.host.tick();self.host.identity='changed';self.host.tick()
         self.assertEqual(self.host.request('api/report?id='+identity)['status'],'failed');self.assertEqual(len(self.host.executions),1);self.assertEqual(self.host.disable_calls,0)
+    def candy_replies(self,*replies):
+        original=self.host.callback
+        responses=iter(replies)
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                request=json.loads(body);prompt=request['input'][0]['content'][0]['text']
+                self.assertIn('五角星形',prompt);self.assertIn('只输出最终数字',prompt)
+                self.assertNotIn('21',prompt);self.assertEqual(request['tool_choice'],'none')
+            if method=='host.model.stream_read':
+                answer=next(responses)
+                if answer is None:
+                    return model_events({'type':'response.output_text.delta','delta':'21 '},end=True)
+                return model_events({'type':'response.completed','response':{'output':[{'content':[{'type':'output_text','text':answer}]}]}},end=True)
+            return original(method,p,body)
+        self.host.callback=callback
+
+    def fast_submit(self,request):
+        return self.host.request('api/submit',dict(accountIds=['acct-test'],requestId=request))['submitted'][0]
+
+    def test_timeline_summary_and_read_only_navigation(self):
+        self.config(probeMode='candy',confirmationRounds=2)
+        self.candy_replies('23','21','25','24')
+        ids=[]
+        for k in range(2):
+            ids.append(self.fast_submit(f'timeline-{k}'));self.host.tick(2)
+        self.assertEqual(len(self.host.executions),4)
+        self.restart_lease()
+        rows={j['id']:j for j in self.host.request('api/jobs')['jobs']}
+        for key,answer in zip(ids,[21,24]):
+            r=self.host.request('api/report?id='+key)
+            self.assertEqual(rows[key]['answer'],answer)
+            self.assertEqual(rows[key]['requestMs'],sum(a['diagnostics']['elapsedMs'] for a in r['attempts']))
+        self.assertFalse(self.host.executions)
+
+    def test_fast_repeated_checks_always_probe(self):
+        self.config(probeMode='candy',fastMode=True,cacheMinutes=30,maxConcurrency=16)
+        self.assertNotIn('cacheMinutes',self.host.request('api/bootstrap')['config'])
+        self.candy_replies('21','23','21','21')
+        requests=[]
+        for n,answer in enumerate([21,23,21]):
+            key=f'fresh-{n}'
+            job=self.fast_submit(key);self.host.tick();report=self.host.request('api/report?id='+job)
+            self.assertEqual(self.fast_submit(key),job)  # HTTP replay must not duplicate the probe
+            self.assertEqual(len(self.host.executions),n+1)
+            self.assertNotIn('cachedAt',report);self.assertNotIn('cacheStamp',report)
+            self.assertEqual(report['rounds'][0]['answer'],answer)
+            self.assertEqual(report['verdict'],'no_match' if answer==21 else 'degraded')
+            requests.append(report['attempts'][0]['requestId'])
+        self.assertEqual(len(set(requests)),3)
+        self.error_log('fresh-overload');self.host.tick();self.assertEqual(len(self.host.executions),4)
+
+    def test_fast_repeat_fingerprint_always_probes(self):
+        self.config(fastMode=True,requestModel='gpt-5.6-luna',degradedModels=['gpt-5.6-luna'])
+        for n in range(2):
+            job=self.fast_submit('fingerprint-'+str(n));self.host.tick()
+            report=self.host.request('api/report?id='+job)
+            self.assertEqual(report['verdict'],'no_match');self.assertEqual(len(report['attempts']),1)
+            self.assertIsNotNone(report['rounds'][0]['score']);self.assertNotIn('cachedAt',report)
+        self.assertEqual(len(self.host.executions),2)
+
+    def test_fast_legacy_hit_is_not_healthy(self):
+        self.config(probeMode='candy',fastMode=True)
+        j=self.fast_submit('legacy');state=self.host.state
+        state['control','main']['value']['config']['cacheMinutes']=30
+        old=state['jobs',j]['value'];old['config']['cacheMinutes']=30
+        old.update(cachedAt=12345,status='completed',finishedAt=12400,verdict='no_match',forceProbe=False,cacheStamp='old')
+        self.restart_lease()
+        for _ in range(2):
+            boot=self.host.request('api/bootstrap');self.assertNotIn('cacheMinutes',boot['config'])
+            self.assertEqual(boot['jobs'][0]['verdict'],'not_measured')
+            r=self.host.request('api/report?id='+j)
+            self.assertEqual((r['verdict'],r['cachedAt']),('not_measured',12345))
+            self.assertNotIn('cacheStamp',r);self.assertNotIn('cacheMinutes',r['config'])
+            self.restart_lease()
+        self.candy_replies('23');self.fast_submit('after-upgrade');self.host.tick()
+        self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['verdict'],'degraded')
+
+    def test_fast_new_submission_refills_during_slow_tail(self):
+        ids=self.pool(3);self.config(fastMode=True,probeMode='candy',maxConcurrency=2)
+        self.candy_replies('21','21','21')
+        original=self.host.callback;added=[];observed=[]
+        def callback(method,p,body):
+            if method=='host.model.execute_stream' and not added:
+                added.append(True)
+                self.host.request('api/submit',dict(accountIds=ids[1:],requestId='later'))
+                self.host.callback_response_delay=1.0
+            elif method=='host.model.execute_stream':
+                observed.append(self.host.timers[0].is_alive())
+            return original(method,p,body)
+        self.host.callback=callback;self.submit();self.host.tick()
+        self.assertEqual(observed,[True,True]);self.assertEqual(len(self.host.executions),3)
+
+    def test_fast_changed_identity_cannot_release_or_pause(self):
+        self.config(fastMode=True,probeMode='candy',protection={'enabled':True})
+        self.candy_replies('23');original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read':self.host.identity='changed-during-request'
+            return original(method,p,body)
+        self.host.callback=callback;j=self.submit();self.host.tick()
+        self.assertEqual(self.host.request('api/report?id='+j)['protectionAction'],'stale')
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+
+    def test_fast_protection_tuning_and_policy_fence(self):
+        self.config(probeMode='candy',protection={'enabled':True})
+        self.candy_replies('23','21','24')
+        self.submit();self.host.tick();self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        job=self.fast_submit('recovery')
+        self.config(fastMode=True,maxConcurrency=16,timeoutSeconds=42,failureRetries=1,retryDelaySeconds=7,
+                    retentionPerAccount=8,protection={'enabled':True,'concurrency':8})
+        self.host.tick();self.assertEqual(self.host.request('api/report?id='+job)['protectionAction'],'recovered')
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        job=self.fast_submit('changed-rule');self.config(confirmationRounds=2);self.host.tick()
+        self.assertEqual(self.host.request('api/report?id='+job)['protectionAction'],'stale')
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertEqual(len(self.host.executions),3)
+
+    def test_fast_throttle_delay_and_unrelated_refill(self):
+        ids=self.pool(4);self.config(fastMode=True,probeMode='candy',maxConcurrency=2,protection={'enabled':True})
+        self.candy_replies('21','21','21');original=self.host.callback
+        def callback(method,p,body):
+            if method=='host.model.execute_stream' and p['account_id']=='acct-test':
+                self.host.executions.append((p,json.loads(body)))
+                raise SimulatedFault('Overloaded',code='upstream',http_status=429,details={'provider':{'code':'server_is_overloaded','retry_after_ms':90000}})
+            return original(method,p,body)
+        self.host.callback=callback
+        batch=self.host.request('api/submit',dict(accountIds=ids,requestId='throttle'))['submitted']
+        self.host.tick(2);j=self.host.request('api/report?id='+batch[0])
+        self.assertEqual(j['status'],'running');self.assertEqual(len(j['attempts']),1)
+        self.assertGreaterEqual(j['nextAt']-j['attempts'][0]['at'],90000)
+        self.assertEqual(len(self.host.executions),4)
+        self.assertEqual(sum(row['status']=='completed' for row in self.host.request('api/jobs')['jobs']),3)
+        self.assertEqual(self.host.request('api/protection')['protections'],[])
+
+    def test_fast_recovery_shared_pool_and_real_rechecks(self):
+        ids=self.pool(8);self.config(fastMode=True,probeMode='candy',maxConcurrency=8,protection={'enabled':True,'concurrency':1})
+        self.candy_replies(*(['23']*8+['21']*8))
+        self.host.request('api/submit',dict(accountIds=ids,requestId='initial'));self.host.tick()
+        self.assertEqual(len(self.host.request('api/protection')['protections']),8)
+        self.host.request('api/protection/recheck',dict(accountIds=ids,requestId='recheck'))
+        self.host.model_response_delay=.12;original=self.host.callback;concurrent=[]
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                concurrent.append(sum(x['value']['pendingProbe'] for (ns,_),x in self.host.state.items() if ns=='jobs'))
+            return original(method,p,body)
+        self.host.callback=callback;self.host.tick()
+        self.assertGreater(max(concurrent),1);self.assertLessEqual(max(concurrent),8)
+        self.assertEqual(len(self.host.executions),16)
+        self.assertTrue(all(r['releasedAt'] for r in self.host.request('api/protection')['protections']))
+
+    def test_fast_no_duplicate_and_rejected_short_circuit(self):
+        self.config(fastMode=True,probeMode='candy',failureRetries=4)
+        self.error_log('fast-trigger');self.host.fail_model=True
+        self.host.tick();self.assertEqual(len(self.host.executions),1)
+        self.assertEqual(self.host.request('api/jobs')['jobs'][0]['status'],'failed')
+        j=self.fast_submit('same-1');self.assertEqual(self.fast_submit('same-2'),j)
+        self.host.tick(2);self.assertEqual(len(self.host.executions),2);self.assertFalse(self.host.updates)
+
+    def test_candy_batch_snapshot_and_no_fingerprint(self):
+        self.assertEqual(self.host.request('api/bootstrap')['config']['probeMode'],'fingerprint')
+        ids=self.pool(3)
+        self.config(probeMode='candy',challengesPerRound=3,confirmationRounds=3)
+        self.candy_replies('21',' 21\n','21')
+        body={'accountIds':ids,'requestId':'batch-quick'}
+        submitted=self.host.request('api/submit',body)
+        self.config(probeMode='fingerprint')
+        self.host.tick(2)
+        self.assertEqual(self.host.request('api/submit',body),submitted)
+        self.assertEqual(len(self.host.executions),3)
+        for j in self.host.request('api/jobs')['jobs']:
+            self.assertEqual((j['verdict'],j['probeMode'],j['answer']),('no_match','candy',21))
+            self.assertIsNone(j['prediction']);self.assertIsNone(j['bankHash'])
+            r=self.host.request('api/report?id='+j['id'])
+            self.assertEqual(len(r['rounds']),1);self.assertIsNone(r['rounds'][0]['score'])
+            self.assertEqual(r['rounds'][0]['answer'],21)
+
+    def test_candy_consecutive_wrong_and_recovery(self):
+        self.config(probeMode='candy',challengesPerRound=3,confirmationRounds=2,protection={'enabled':True})
+        self.candy_replies('121','23','21')
+        job=self.submit();self.host.tick()
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertEqual(self.host.request('api/report?id='+job)['verdict'],'suspected')
+        self.host.tick();r=self.host.request('api/report?id='+job)
+        self.assertEqual([x['answer'] for x in r['rounds']],[121,23]);self.assertEqual(r['verdict'],'degraded')
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'quick-recovery'})
+        self.host.tick();self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertEqual(self.lease()['events'][-1]['action'],'recovered')
+        self.assertEqual(len(self.host.executions),3);self.assertEqual(self.host.updates,[])
+
+    def test_candy_invalid_retry_and_correct_stops_confirmation(self):
+        self.config(probeMode='candy',confirmationRounds=2,autoDisable=True,failureRetries=2)
+        self.candy_replies('25','答案是21',None,'21')
+        job=self.submit();self.host.tick(4);r=self.host.request('api/report?id='+job)
+        self.assertEqual([x['answer'] for x in r['rounds']],[25,21])
+        self.assertEqual([bool(a['error']) for a in r['attempts']],[False,True,True,False])
+        self.assertEqual(r['verdict'],'no_match');self.assertEqual(r['consecutive'],0)
+        self.assertEqual(self.host.updates,[])
+
+    def test_candy_failure_never_counts_as_wrong(self):
+        self.config(probeMode='candy',failureRetries=1,requestRejectedAction='disable',autoDisable=True)
+        self.candy_replies('2 1','21.0')
+        job=self.submit();self.host.tick(2);r=self.host.request('api/report?id='+job)
+        self.assertEqual((r['status'],r['verdict'],r['rounds']),('failed','inconclusive',[]))
+        self.host.fail_model=True
+        self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'quick-reject'})
+        self.host.tick(2);self.assertEqual(len(self.host.executions),4);self.assertEqual(self.host.updates,[])
+
+    def test_candy_schedule_and_log_trigger(self):
+        self.config(probeMode='candy',schedule={'enabled':True,'scope':'ids','accountIds':['acct-test']})
+        self.host.close();state=self.host.state;state[('control','main')]['value']['nextDue']=1
+        self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.candy_replies('21','21');self.host.tick();self.error_log('quick-log');self.host.tick()
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual({j['source'] for j in jobs},{'schedule','error_code'})
+        self.assertTrue(all(j['answer']==21 and j['verdict']=='no_match' for j in jobs))
+
     def test_three_round_confirmation_and_disable_retry(self):
         models=[m['id'] for m in json.loads(self.host.bank)['models']]
         self.config(autoDisable=True,degradedModels=models,lowConfidencePercent=0,degradedPercent=0,confirmationRounds=3)

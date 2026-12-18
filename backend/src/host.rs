@@ -566,6 +566,9 @@ pub async fn execute(
 ) -> Result<ExecutionResult, Box<ExecutionError>> {
     let cfg = &job.config;
     let mut body = json!({"model":cfg.request_model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
+    if job.is_candy() {
+        body["tool_choice"] = json!("none");
+    }
     if let Some(t) = cfg.temperature {
         body["temperature"] = json!(t);
     }
@@ -703,6 +706,8 @@ pub async fn execute(
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.
     if (response.terminal.is_some() || timed_out || matches!(&result, Ok(Ok(()))))
+        // A numeric prefix is never evidence for passing a quick check.
+        && (!job.is_candy() || kind == "completed")
         && !progress.is_cancelled(&job.id)
         && let Some(text) = response.text()
     {

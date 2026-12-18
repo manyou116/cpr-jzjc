@@ -81,6 +81,8 @@ def main():
                     assert after["config"][key] == [m for m in value if m in new_models] or (not any(m in new_models for m in value)), (value, after["config"][key])
                 elif cross_engine and key == "aliases":
                     assert after["config"][key] == {k: v for k, v in value.items() if v in new_models}
+                elif key == "cacheMinutes":
+                    assert "cacheMinutes" not in after["config"]
                 elif key == "retentionDays":
                     # 1.7.1 fixes history retention to the most recent three days.
                     assert value in (3,47) and after["config"][key] == 3, (value, after["config"][key])
@@ -111,10 +113,18 @@ def main():
                 assert after["banks"]["active"]["hash"] == after["banks"]["builtin"]["hash"]
                 assert after["banks"]["active"]["format"] == "lmfpd-v1" and after["banks"]["previous"] is None
                 assert not any(k[0] == "banks" for k in current.state), "ModelTrace bank chunks must be removed"
+            elif before["banks"]["active"]["hash"] == before["banks"]["builtin"]["hash"] and before["banks"]["builtin"]["hash"] != after["banks"]["builtin"]["hash"]:
+                old_hash = before["banks"]["active"]["hash"]
+                assert after["banks"]["active"] == after["banks"]["builtin"]
+                assert after["banks"]["previous"]["hash"] == old_hash
+                assert not any(ns in ("banks", "bankspill") for ns, _ in current.state)
+                current.fail_download = True
+                assert current.request("api/banks/rollback", {})["active"]["hash"] == old_hash
+                assert current.request("api/banks/builtin", {})["active"] == after["banks"]["builtin"]
             else:
                 assert after["banks"]["active"]["hash"] == before["banks"]["active"]["hash"]
             assert len(current.executions) == 0
-            kept = "lm-detector bank installed" if cross_engine else "bank retained"
+            kept = "new built-in bank installed" if before["banks"]["builtin"]["hash"] != after["banks"]["builtin"]["hash"] else "bank retained"
             print(f"Upgrade {manifests[0]['version']} -> {manifests[1]['version']}: settings, schedule and history retained; {kept}; no probe replay.")
         finally:
             current.close()

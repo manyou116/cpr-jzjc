@@ -1,6 +1,7 @@
-//! Native lm-detector scoring, vendored from the upstream Rust SDK (`sdk/rust`, lmfpd 0.2.0) of
-//! https://github.com/Ikaleio/lm-detector. `analysis`, `challenge`, `codec`, `features` and `ranker` are upstream
-//! files with only their module paths changed; `data` keeps upstream decoding without its network and cache layer.
+//! Native lm-detector scoring, vendored from the upstream Rust SDK (`sdk/rust`, lmfpd 0.3.0) of
+//! https://github.com/Ikaleio/lm-detector. `analysis`, `challenge`, `codec`, `features`, `numeric`, `rerank` and `ranker` are upstream
+//! files with local paths, lint fixes, bounded reference validation and the original sequence gate.
+//! `data` omits the network and cache layer.
 //! Only the request/stream code is left out: the plugin sends probes through the CPR host.
 #![allow(dead_code, unused_imports)]
 
@@ -18,6 +19,10 @@ mod error;
 mod features;
 #[rustfmt::skip]
 mod ranker;
+#[rustfmt::skip]
+mod numeric;
+#[rustfmt::skip]
+mod rerank;
 
 use serde::{Deserialize, Serialize};
 
@@ -201,4 +206,42 @@ pub fn unpack(packed: &[u8]) -> Option<(&[u8], &[u8])> {
     let length = u32::from_le_bytes(packed.get(..4)?.try_into().ok()?) as usize;
     let bundle = packed.get(4..4usize.checked_add(length)?)?;
     Some((bundle, &packed[4 + length..]))
+}
+
+#[cfg(test)]
+mod conformance {
+    use super::*;
+    use serde_json::Value;
+    #[test]
+    fn upstream_cases_match_the_bundled_detector() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../../../vendor/lmfpd/data/conformance.json"))
+                .unwrap();
+        let d = Detector::decode(crate::banks::builtin_bytes()).unwrap();
+        assert_eq!(d.built_at(), cases["data"]["built_at"]);
+        assert!(d.data.rerank.is_some());
+        for c in cases["cases"].as_array().unwrap() {
+            let name = &c["name"];
+            let outputs: Vec<Output> = serde_json::from_value(c["outputs"].clone()).unwrap();
+            let out = analysis::analyze_outputs(&outputs, &d.data, c["strict"].as_bool().unwrap())
+                .unwrap();
+            let expect = &c["expected"];
+            assert_eq!(
+                serde_json::to_value(out.decision).unwrap(),
+                expect["decision"],
+                "{name}"
+            );
+            assert_eq!(out.prediction, expect["prediction"], "{name}");
+            assert_eq!(out.results.len() as u64, expect["count"], "{name}");
+            for (key, value) in [
+                ("probability", out.probability),
+                ("ranking_score", out.ranking_score),
+            ] {
+                match (expect[key].as_f64(), value) {
+                    (Some(a), Some(b)) => assert!((a - b).abs() < 1e-6, "{name} {key}: {a} vs {b}"),
+                    (a, b) => assert_eq!(a, b, "{name} {key}"),
+                }
+            }
+        }
+    }
 }

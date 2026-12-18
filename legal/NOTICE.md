@@ -2,7 +2,7 @@
 
 本插件使用 lm-detector 检测方法与参考数据；没有集成 Meow 检测器。
 
-- lm-detector： https://github.com/Ikaleio/lm-detector ，MIT。评分代码来自其 Rust SDK（`sdk/rust`，lmfpd 0.2.0），仅调整模块路径；固定提交与内置数据摘要见 `vendor/lmfpd/SOURCE.json`，原许可证见 `vendor/lmfpd/LICENSE`。在线更新从 https://lm.ikale.io/data/ 或其 npm 镜像下载参考库与检测器。
+- lm-detector： https://github.com/Ikaleio/lm-detector ，MIT。评分代码来自其 Rust SDK（`sdk/rust`，lmfpd 0.3.0），适配模块路径和离线数据加载；固定提交与内置数据摘要见 `vendor/lmfpd/SOURCE.json`，原许可证见 `vendor/lmfpd/LICENSE`。在线更新从 https://lm.ikale.io/data/ 或其 npm 镜像下载参考库与检测器。
 - ModelTrace： https://github.com/xqy2006/ModelTrace ，MIT。lm-detector 致谢其算法思路与部分原始数据。
 - Codex Proxy RS SDK： https://github.com/zyycn/codex-proxy-rs ，Apache-2.0。固定提交见 `backend/Cargo.toml`。
 - @codex-proxy/ui： https://github.com/zyycn/codex-proxy-ui ，使用 0.6.0 发布包。

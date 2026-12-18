@@ -2,6 +2,7 @@ mod accounts;
 mod banks;
 mod domain;
 mod engine;
+mod fast;
 mod history;
 mod host;
 mod lmfpd;
@@ -71,6 +72,8 @@ fn registration() -> ManagementRegistration {
         ("POST", "api/delete"),
         ("POST", "api/retry-disable"),
         ("POST", "api/retry-group"),
+        ("GET", "api/groups"),
+        ("POST", "api/move-group"),
         ("POST", "api/move-normal"),
         ("POST", "api/move-degraded"),
         ("POST", "api/banks/check"),
@@ -179,8 +182,12 @@ async fn handle(
             }
         }
         ("POST", "api/config") => {
-            let cfg = serde_json::from_value(body["config"].clone())
-                .map_err(|_| host::fault("配置字段格式无效"))?;
+            let mut config = body["config"].clone();
+            if let Some(fields) = config.as_object_mut() {
+                fields.remove("cacheMinutes");
+            }
+            let cfg =
+                serde_json::from_value(config).map_err(|_| host::fault("配置字段格式无效"))?;
             m.set_config(
                 h,
                 cfg,
@@ -254,6 +261,14 @@ async fn handle(
                 .ok_or_else(|| host::fault("没有可重试的移组操作"))?;
             m.move_group(h, i).await?;
             Ok(json!({"ok":true}))
+        }
+        ("POST", "api/move-group") => {
+            let ids: Vec<String> = serde_json::from_value(body["accountIds"].clone())
+                .map_err(|_| host::fault("账户列表格式错误"))?;
+            let group = body["groupId"]
+                .as_str()
+                .ok_or_else(|| host::fault("请选择目标分组"))?;
+            m.move_selected_accounts(h, &ids, group).await
         }
         ("POST", path @ ("api/move-normal" | "api/move-degraded")) => {
             let id = body["accountId"].as_str().unwrap_or("");
@@ -457,6 +472,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && progress.archived(&query("id"))
                 {
                     archived_report(&call.host, &query("id")).await
+                } else if method == "GET" && call.request.path == "api/groups" {
+                    host::groups(&call.host)
+                        .await
+                        .map(|groups| json!({"groups":groups}))
                 } else if method == "GET" && call.request.path == "api/accounts" {
                     let offset = query("offset").parse::<usize>().unwrap_or(0);
                     accounts.window(&call.host, offset).await

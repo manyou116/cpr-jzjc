@@ -2,7 +2,6 @@
 //! A bank is stored packed as upstream's cache layout (u32 LE length of `bundle.json`, `bundle.json`,
 //! `shared_detector.bin`) and identified by the SHA-256 of that packed form.
 use crate::{
-    engine::Engine,
     host::{self, fault},
     lmfpd,
 };
@@ -27,13 +26,43 @@ pub const DATA_URLS: &[&str] = &[
 const MAX_RAW: usize = 16 * 1024 * 1024;
 const MAX_BUNDLE: usize = 1024 * 1024;
 const MAX_PART: usize = 8 * 1024 * 1024;
-/// Reserve equal shares of the banks namespace for the active and rollback copies.
+// Each namespace is limited to 16 MiB by CPR. Keep the original 43 keys per
+// bank in `banks`; only overflow uses `bankspill`. Old keys never move.
 pub const MAX_STORED_BANKS: usize = 2;
-const BANK_BUDGET: usize = 16 * 1024 * 1024 / MAX_STORED_BANKS;
+const NAMESPACES: [&str; 2] = ["banks", "bankspill"];
+const SHARE: usize = 16 * 1024 * 1024 / MAX_STORED_BANKS;
 const CHUNK: usize = 192 * 1024;
-// Each Base64 chunk is a JSON string. Only the two quotes count as extra bytes.
-const MAX_CHUNKS: usize = BANK_BUDGET.div_ceil(CHUNK + 2);
-const MAX_ENCODED_BYTES: usize = BANK_BUDGET - 2 * MAX_CHUNKS;
+const CHUNKS_PER_SHARE: usize = SHARE.div_ceil(CHUNK + 2);
+const MAX_CHUNKS: usize = CHUNKS_PER_SHARE * NAMESPACES.len();
+// Reserve two JSON quotes per block, then align to a Base64 quartet.
+const PAYLOAD_PER_SHARE: usize = (SHARE - 2 * CHUNKS_PER_SHARE) / 4 * 4;
+const MAX_ENCODED_BYTES: usize = PAYLOAD_PER_SHARE * NAMESPACES.len();
+fn namespace(index: usize) -> Result<&'static str, PluginFault> {
+    NAMESPACES
+        .get(index / CHUNKS_PER_SHARE)
+        .copied()
+        .ok_or_else(|| fault("指纹库分块数量无效"))
+}
+
+// The previous release's bundled bytes were never stored by CPR. Keep an
+// offline copy for in-flight jobs and explicit rollback across an upgrade.
+const PREVIOUS: &[u8] = include_bytes!("../../vendor/lmfpd/data/previous.pack.zst");
+pub fn previous_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        serde_json::from_str::<Value>(SOURCE).unwrap()["previousPackedSha256"]
+            .as_str()
+            .unwrap()
+            .into()
+    })
+}
+fn previous_bytes() -> Result<Vec<u8>, PluginFault> {
+    let data = decompress(PREVIOUS)?;
+    if hash(&data) != previous_hash() {
+        return Err(fault("上一版内置指纹库摘要校验失败"));
+    }
+    Ok(data)
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
@@ -142,31 +171,45 @@ fn inspect(packed: &[u8]) -> Result<Bank, PluginFault> {
         calibrated: detector.calibrated(),
     })
 }
-/// Validates packed data and warms the scoring cache with it.
-pub fn validate(engine: &mut Engine, data: &[u8]) -> Result<Bank, PluginFault> {
-    let bank = inspect(data)?;
-    engine.load(&bank.hash, data)?;
-    Ok(bank)
+// Do not evict the active detector just to check for new data. Compression
+// and inspection must not block the scheduler on the current-thread runtime.
+pub async fn inspect_download(data: Vec<u8>) -> Result<Bank, PluginFault> {
+    tokio::task::spawn_blocking(move || inspect(&data))
+        .await
+        .map_err(|_| fault("指纹库校验线程异常"))?
+}
+pub async fn prepare_update(data: Vec<u8>) -> Result<(Bank, Vec<String>), PluginFault> {
+    tokio::task::spawn_blocking(move || Ok((inspect(&data)?, encode(&data)?)))
+        .await
+        .map_err(|_| fault("指纹库压缩线程异常"))?
 }
 pub fn encode(data: &[u8]) -> Result<Vec<String>, PluginFault> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::best());
     enc.write_all(data).map_err(|_| fault("指纹库压缩失败"))?;
     let bytes = enc.finish().map_err(|_| fault("指纹库压缩失败"))?;
     let text = STANDARD.encode(bytes);
+    split_encoded(&text)
+}
+fn split_encoded(text: &str) -> Result<Vec<String>, PluginFault> {
     if text.len() > MAX_ENCODED_BYTES {
-        return Err(fault("指纹库压缩后超过存储预算"));
+        return Err(fault(format!(
+            "指纹库压缩后超过存储预算（编码后 {} 字节，上限 {} 字节），当前库和回退库未变",
+            text.len(),
+            MAX_ENCODED_BYTES
+        )));
     }
     Ok(text
         .as_bytes()
-        .chunks(CHUNK)
+        .chunks(PAYLOAD_PER_SHARE)
+        .flat_map(|share| share.chunks(CHUNK))
         .map(|s| String::from_utf8(s.to_vec()).unwrap())
         .collect())
 }
 pub async fn persist(host: &HostClient, bank: &Bank, chunks: &[String]) -> Result<(), PluginFault> {
     for (i, chunk) in chunks.iter().enumerate() {
         let key = format!("{}-{i}", bank.hash);
-        let old = host::state_get(host, "banks", &key).await?;
-        host::state_put(host, "banks", &key, chunk, old.map(|r| r.version)).await?;
+        let old = host::state_get(host, namespace(i)?, &key).await?;
+        host::state_put(host, namespace(i)?, &key, chunk, old.map(|r| r.version)).await?;
     }
     Ok(())
 }
@@ -174,12 +217,17 @@ pub async fn read(host: &HostClient, bank: &Bank) -> Result<Vec<u8>, PluginFault
     if bank.hash == builtin().hash {
         return Ok(builtin_bytes().to_vec());
     }
+    if bank.chunks == 0 && bank.hash == previous_hash() {
+        return tokio::task::spawn_blocking(previous_bytes)
+            .await
+            .map_err(|_| fault("上一版内置库读取失败"))?;
+    }
     if bank.chunks == 0 || bank.chunks > MAX_CHUNKS {
         return Err(fault("指纹库分块数量无效"));
     }
     let mut encoded = String::new();
     for i in 0..bank.chunks {
-        let r = host::state_get(host, "banks", &format!("{}-{i}", bank.hash))
+        let r = host::state_get(host, namespace(i)?, &format!("{}-{i}", bank.hash))
             .await?
             .ok_or_else(|| fault("指纹库数据缺失，请回退或恢复内置库"))?;
         encoded.push_str(
@@ -188,6 +236,12 @@ pub async fn read(host: &HostClient, bank: &Bank) -> Result<Vec<u8>, PluginFault
                 .ok_or_else(|| fault("指纹库分块格式无效"))?,
         );
     }
+    let expected = bank.hash.clone();
+    tokio::task::spawn_blocking(move || decode_stored(&encoded, &expected))
+        .await
+        .map_err(|_| fault("指纹库解压线程异常"))?
+}
+fn decode_stored(encoded: &str, expected: &str) -> Result<Vec<u8>, PluginFault> {
     let bytes = STANDARD
         .decode(encoded)
         .map_err(|_| fault("指纹库分块损坏"))?;
@@ -196,14 +250,14 @@ pub async fn read(host: &HostClient, bank: &Bank) -> Result<Vec<u8>, PluginFault
         .take(MAX_RAW as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|_| fault("指纹库解压失败"))?;
-    if data.len() > MAX_RAW || hash(&data) != bank.hash {
+    if data.len() > MAX_RAW || hash(&data) != expected {
         return Err(fault("指纹库摘要校验失败"));
     }
     Ok(data)
 }
 pub async fn remove(host: &HostClient, bank: &Bank) -> Result<(), PluginFault> {
     for i in 0..bank.chunks {
-        host::state_delete(host, "banks", &format!("{}-{i}", bank.hash)).await?;
+        host::state_delete(host, namespace(i)?, &format!("{}-{i}", bank.hash)).await?;
     }
     Ok(())
 }
@@ -295,11 +349,16 @@ async fn download_from(
             return Err(fault("检测器数据超过16MiB"));
         }
     }
-    let detector = decompress(&compressed)?;
-    if hash(&detector) != version {
-        return Err(fault("检测器摘要校验失败"));
-    }
-    Ok(lmfpd::pack(&bundle_bytes, &detector))
+    let version = version.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let detector = decompress(&compressed)?;
+        if hash(&detector) != version {
+            return Err(fault("检测器摘要校验失败"));
+        }
+        Ok(lmfpd::pack(&bundle_bytes, &detector))
+    })
+    .await
+    .map_err(|_| fault("检测器解压线程异常"))?
 }
 /// Downloads packed data from the first working source; with `expected`, only that detector version is accepted.
 pub async fn download(
@@ -322,26 +381,62 @@ mod tests {
     #[test]
     fn two_full_banks_fit_host_quotas() {
         let manifest: Value = serde_json::from_str(include_str!("../../plugin.json")).unwrap();
-        let limits = manifest["state"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["namespace"] == "banks")
-            .unwrap();
-        let chunks = MAX_ENCODED_BYTES.div_ceil(CHUNK);
-        assert_eq!(chunks, MAX_CHUNKS);
-        let value_bytes = serde_json::to_vec(&"A".repeat(CHUNK)).unwrap().len();
-        let bank_bytes = MAX_ENCODED_BYTES + chunks * (value_bytes - CHUNK);
-        assert!(value_bytes as u64 <= limits["maximumValueBytes"].as_u64().unwrap());
-        assert!((chunks * MAX_STORED_BANKS) as u64 <= limits["maximumRecords"].as_u64().unwrap());
-        assert!((bank_bytes * MAX_STORED_BANKS) as u64 <= limits["maximumBytes"].as_u64().unwrap());
+        let chunks = split_encoded(&"A".repeat(MAX_ENCODED_BYTES)).unwrap();
+        assert_eq!(chunks.len(), MAX_CHUNKS);
+        assert_eq!(namespace(42).unwrap(), "banks");
+        assert_eq!(namespace(43).unwrap(), "bankspill");
+        assert!(namespace(MAX_CHUNKS).is_err());
+        assert!(split_encoded(&"A".repeat(MAX_ENCODED_BYTES + 4)).is_err());
+        for ns in NAMESPACES {
+            let limit = manifest["state"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["namespace"] == ns)
+                .unwrap();
+            let sizes: Vec<_> = chunks
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| namespace(*i).unwrap() == ns)
+                .map(|(_, chunk)| serde_json::to_vec(chunk).unwrap().len())
+                .collect();
+            assert!(
+                sizes
+                    .iter()
+                    .all(|n| *n <= 250000
+                        && *n as u64 <= limit["maximumValueBytes"].as_u64().unwrap())
+            );
+            assert!(
+                (sizes.len() * MAX_STORED_BANKS) as u64
+                    <= limit["maximumRecords"].as_u64().unwrap()
+            );
+            assert!(
+                (sizes.iter().sum::<usize>() * MAX_STORED_BANKS) as u64
+                    <= limit["maximumBytes"].as_u64().unwrap()
+            );
+        }
+    }
+    #[test]
+    fn pinned_data_and_previous_builtin_are_valid() {
+        let source: Value = serde_json::from_str(SOURCE).unwrap();
+        assert_eq!(hash(BUILTIN_BUNDLE), source["bundleSha256"]);
+        assert_eq!(builtin().commit, source["detectorSha256"]);
+        assert_eq!(builtin().built_at, source["builtAt"]);
+        let old = inspect(&previous_bytes().unwrap()).unwrap();
+        assert_eq!(old.hash, previous_hash());
+        assert!(old.calibrated);
+        assert_ne!(old.hash, builtin().hash);
     }
 
     #[test]
     fn compressed_roundtrip_and_builtin_identity() {
         let data = builtin_bytes();
         let c = encode(data).unwrap();
-        let b = STANDARD.decode(c.join("")).unwrap();
+        let encoded = c.join("");
+        eprintln!("persisted {} bytes in {} chunks", encoded.len(), c.len());
+        assert!(c.len() > CHUNKS_PER_SHARE && c.len() <= MAX_CHUNKS);
+        assert_eq!(decode_stored(&encoded, &builtin().hash).unwrap(), data);
+        let b = STANDARD.decode(encoded).unwrap();
         let mut out = vec![];
         GzDecoder::new(b.as_slice()).read_to_end(&mut out).unwrap();
         assert_eq!(out, data);

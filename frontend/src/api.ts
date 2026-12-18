@@ -22,7 +22,7 @@ export async function request<T>(method: string, path: string, body?: unknown): 
         if (merged) throw new Error('插件分页响应无效')
         return value as T
       }
-      if (method !== 'GET' || !['jobs', 'accounts', 'models', 'protections'].includes(page.field) || !Array.isArray(value[page.field]) || typeof page.snapshot !== 'string') throw new Error('插件分页响应无效')
+      if (method !== 'GET' || !['jobs', 'accounts', 'models', 'protections', 'groups'].includes(page.field) || !Array.isArray(value[page.field]) || typeof page.snapshot !== 'string') throw new Error('插件分页响应无效')
       if (!merged) {
         merged = value; snapshot = page.snapshot; field = page.field
       } else {
@@ -60,7 +60,7 @@ export const api = {
     return { accounts }
   },
   models: (key: string) => request<{ models: string[] }>('GET', `api/models?keyId=${encodeURIComponent(key)}`),
-  progress: (since?: string) => request<{ revision: string; changed: boolean; delta?:boolean; previousRevision?:string; removedJobIds?:string[]; filterStatus?:FilterStatus; dispatchReady?: boolean; jobs: Job[] | null; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}&delta=1`}`),
+  progress: (since?: string) => request<{ revision: string; changed: boolean; delta?:boolean; previousRevision?:string; removedJobIds?:string[]; filterStatus?:FilterStatus; dispatchReady?: boolean; dispatchLimit?: number; jobs: Job[] | null; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}&delta=1`}`),
   jobs: () => request<{ revision?:string; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', 'api/jobs'),
   report: (id: string) => request<Report>('GET', `api/report?id=${encodeURIComponent(id)}`),
   save: (config: Config, revision: number) => request<{ revision: number; config: Config }>('POST', 'api/config', { config, revision }),
@@ -76,12 +76,16 @@ export const api = {
   deleteMany: (ids: string[]) => request<{ deleted: number; skipped: number }>('POST', 'api/delete', { ids }),
   retryDisable: (id: string) => request('POST', 'api/retry-disable', { id }),
   retryGroup: (id: string) => request('POST', 'api/retry-group', { id }),
+  groups: () => request<{ groups: Group[] }>('GET', 'api/groups'),
+  moveSelected: (accountIds: string[], groupId: string) => request<{
+    moved: string[]; unchanged: string[]; skipped: string[]; unverified: string[]
+  }>('POST', 'api/move-group', { accountIds, groupId }),
   moveAccountGroup: (accountId: string, group: 'normal' | 'degraded') => request<{ moved: boolean }>('POST', `api/move-${group}`, { accountId }),
   bank: (operation: 'check' | 'apply' | 'rollback' | 'builtin') => request<Banks>('POST', `api/banks/${operation}`, {}),
 }
 export const date = (value: number | string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
 export const percent = (n: number | null | undefined) => n == null ? '—' : `${(n * 100).toFixed(1)}%`
 export const active = (job?: Job) => !!job && ['queued', 'running'].includes(job.status)
-export const verdict = (s: string) => ({ degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')
+export const verdict = (s: string) => ({ not_measured: '非实测', degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')
 export const statusLabels: Record<string, string> = { normal: '正常', error: '异常', quota_paused: '额度暂停', quota_exhausted: '额度耗尽', rate_limited: '限流' }
 export const status = (a: Account) => !a.enabled ? '已停用' : (statusLabels[a.status] || a.status)

@@ -16,6 +16,7 @@ pub struct Progress {
 
 #[derive(Default)]
 struct Snapshot {
+    dispatch_limit: usize,
     ready: bool,
     epoch: String,
     revision: u64,
@@ -68,6 +69,13 @@ impl Progress {
             .lock()
             .unwrap()
             .retain(|id| s.reports.contains_key(id));
+    }
+    pub fn set_dispatch_limit(&self, limit: usize) {
+        let mut s = self.state.write().unwrap();
+        if s.dispatch_limit != limit {
+            s.dispatch_limit = limit;
+            s.revision += 1;
+        }
     }
     pub fn metadata(&self, banks: Value, next: Option<u64>, error: Option<String>) {
         let mut s = self.state.write().unwrap();
@@ -157,6 +165,7 @@ impl Progress {
         let revision = format!("{}:{}", s.epoch, s.revision);
         let changed = since != Some(revision.as_str());
         let mut v = json!({"revision":revision,"changed":changed,"jobs":null,"nextDue":s.next_due,"scheduleError":s.schedule_error,"errorTrigger":s.trigger});
+        v["dispatchLimit"] = json!(s.dispatch_limit);
         if changed {
             let after = since
                 .and_then(|r| r.split_once(':'))

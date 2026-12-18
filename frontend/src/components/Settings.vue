@@ -40,6 +40,8 @@ async function showSection(key: string) {
 }
 
 function normalizeFilters(config: Config) {
+  config.probeMode ??= 'fingerprint'
+  config.fastMode ??= false
   config.protection ??= { enabled:false, hours:12, maxHours:24, renew:true, autoCheck:true, firstMinutes:30, intervalMinutes:60, concurrency:2, earlyRelease:true }
   config.triggerPlans ??= []
   config.triggerGroups ??= []
@@ -138,6 +140,10 @@ const groupChoices = computed(() => props.groups.map(g => ({ value: g.id, label:
 const pendingOptions = computed(() => [{ value: '', label: '不移组（默认）' }, ...groupChoices.value])
 const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移入降智按钮）' }, ...groupChoices.value])
 const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
+const probeOptions = [{ value: 'fingerprint', label: '模型指纹检测' }, { value: 'candy', label: '糖果题快检' }]
+const candy = computed(() => cfg.value.probeMode === 'candy')
+const shownRequests = computed(() => candy.value ? requestNumbers.filter(f => f.key !== 'challengesPerRound') : requestNumbers)
+const shownRules = computed(() => candy.value ? ruleNumbers.filter(f => !['lowConfidencePercent','degradedPercent','lowConfidenceRetries'].includes(f.key)) : ruleNumbers)
 const ruleOptions = [{ value: 'degraded_model', label: '出现降级模型' }, { value: 'target_mismatch', label: '与目标模型不匹配' }]
 const targetModel = computed(() => cfg.value.aliases?.[cfg.value.requestModel] || cfg.value.requestModel)
 const targetInBank = computed(() => props.banks.active.models.some(m => m.id === targetModel.value))
@@ -267,7 +273,7 @@ function save() {
     <header ref="savebar" class="savebar" :class="{ floating: dirty }">
       <div class="savebar-text">
         <h2>检测参数</h2>
-        <p>手动与定时检测共用；保存后用于新任务，运行中的任务沿用原配置。</p>
+        <p>手动与定时检测共用。保存后新任务使用新参数，已有任务沿用原检测参数。</p>
       </div>
       <div class="savebar-actions">
         <span aria-live="polite"><span v-if="dirty" class="pill dot tone-warning">有未保存的修改</span><span v-else class="saved"><Check :size="14" />已保存</span></span>
@@ -290,6 +296,20 @@ function save() {
         <div class="panel-title"><span class="panel-icon"><SlidersHorizontal :size="17" /></span><div><h3 :id="id('request')">检测请求</h3><p>发送探测请求所用的 Key、模型与生成参数。</p></div></div>
       </div>
       <div class="grid">
+        <div class="field span-all">
+          <div class="field-row">
+            <span class="field-label" :id="id('probe-mode')">检测方式</span>
+            <ZSegmented v-model="cfg.probeMode" :options="probeOptions" :aria-labelledby="id('probe-mode')" aria-label="检测方式" />
+          </div>
+          <span v-if="candy" class="help">每轮只问一道糖果题，不调用指纹检测。回答 <b>21</b> 即通过；连续答错 <b>{{ cfg.confirmationRounds }}</b> 轮才确认降智。可在「判定与复测」调整轮数。</span>
+        </div>
+        <div class="field span-all">
+          <div class="field-row">
+            <ZSwitch v-model="cfg.fastMode" label="极速调度" />
+          </div>
+          <span class="help">每次检测都重新请求模型，不复用历史结果。开启后复检共享全局并发，遇到过载自动降速。</span>
+          <span v-if="cfg.fastMode" class="help">新任务失败最多重试 1 次，明确拒绝不重试、不停用。不会自动更改模型、推理强度、超时或判定规则。</span>
+        </div>
         <div class="field"><span class="field-label">计量 Key</span><ZSelect v-model="cfg.keyId" :options="keyOptions" placeholder="选择已有 Key" aria-label="计量Key" /></div>
         <div class="field"><label class="field-label" :for="id('model')">请求模型</label><ZInput :id="id('model')" v-model="cfg.requestModel" placeholder="gpt-6.1-sol" aria-label="请求模型" /></div>
         <div class="field">
@@ -302,7 +322,7 @@ function save() {
           <span :id="id('temperature-help')" class="help">0–2，留空使用模型默认值。</span>
         </div>
         <div class="field"><span class="field-label">推理强度</span><ZSelect v-model="cfg.reasoningEffort" :options="effortOptions" aria-label="推理强度" /></div>
-        <div v-for="f in requestNumbers" :key="f.key" class="field">
+        <div v-for="f in shownRequests" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
           <span :id="id(`${f.key}-help`)" class="help" :class="{ detail: f.detail }" :title="f.detail">{{ f.help }}<Info v-if="f.detail" :size="12" class="help-icon" /></span>
@@ -313,12 +333,12 @@ function save() {
     <!-- 2. Verdict rules -->
     <section v-if="currentSection === 'rules'" ref="panel" class="panel rules" tabindex="-1" :aria-labelledby="id('rules')">
       <div class="panel-head">
-        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p>按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。</p></div></div>
-        <div class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
+        <div class="panel-title"><span class="panel-icon"><ShieldAlert :size="17" /></span><div><h3 :id="id('rules')">降智判定与复测</h3><p v-if="candy">糖果题标准答案为 21。只对完整的数字回答判对错；格式异常、超时和请求失败按重试次数处理，不计为答错，也不触发停用。</p><p v-else>按所选判定规则，最高候选满足条件且（有置信度时）概率达到阈值，按确认轮数判定降智。</p></div></div>
+        <div v-if="!candy" class="panel-actions"><ZButton :disabled="busy" title="阈值 20% / 90%，确认 1 轮，复测 1 次，失败重试 4 次，保留账户调度，间隔 10 秒，监听过载错误码" @click="useDefaults"><template #icon><RotateCcw :size="14" /></template>使用默认规则</ZButton></div>
       </div>
       <div v-if="rulesNotice" class="notice tone-info block" role="status"><Info :size="15" /><span>{{ rulesNotice }}</span></div>
 
-      <div class="field rule-field">
+      <div v-if="!candy" class="field rule-field">
         <span :id="id('rule')" class="field-label">降智判定规则</span>
         <ZSegmented v-model="cfg.degradeRule" :options="ruleOptions" :aria-labelledby="id('rule')" aria-label="降智判定规则" />
         <span v-if="cfg.degradeRule === 'degraded_model'" class="help">最高候选出现在下方降级模型名单中即视为降智；请求模型本身在名单内时不判定。</span>
@@ -326,7 +346,7 @@ function save() {
           <b v-if="!targetInBank" class="text-danger">当前目标模型不在指纹库中，请在别名中映射到库内模型。</b></span>
       </div>
 
-      <div v-if="cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
+      <div v-if="!candy && cfg.degradeRule === 'degraded_model'" class="models" role="group" :aria-labelledby="id('models')">
         <div class="models-head">
           <span :id="id('models')" class="field-label">降级模型名单</span>
           <span class="pill" :class="cfg.degradedModels.length ? 'tone-primary' : 'tone-danger'">已选 {{ cfg.degradedModels.length }} / {{ banks.active.models.length }}</span>
@@ -344,17 +364,17 @@ function save() {
       </div>
 
       <div class="grid">
-        <div v-for="f in ruleNumbers" :key="f.key" class="field">
+        <div v-for="f in shownRules" :key="f.key" class="field">
           <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
           <input :id="id(f.key)" class="control" type="number" :min="f.min" :max="f.max" :step="f.step" :value="cfg[f.key]" :aria-describedby="id(`${f.key}-help`)" @input="number($event, f.key)">
-          <span :id="id(`${f.key}-help`)" class="help">{{ f.help }}</span>
+          <span :id="id(`${f.key}-help`)" class="help">{{ cfg.fastMode && f.key==='failureRetries' ? '极速调度最多重试 1 次；设为 0 则不重试，明确拒绝不重试。' : f.help }}</span>
         </div>
-        <div class="field span-all">
+        <div v-if="!candy && !cfg.fastMode" class="field span-all">
           <span class="field-label">请求被拒绝后的处理</span>
           <ZSelect v-model="cfg.requestRejectedAction" :disabled="cfg.protection.enabled" :options="rejectedOptions" aria-label="请求被拒绝后的处理" />
           <span class="help">认证、Key 权限或模型参数被拒绝且失败重试耗尽后生效。保留调度时，已启用的定时或日志触发可在下次继续检测；停止调度后需在宿主手动恢复。此项独立于确认降智后的处理。</span>
         </div>
-        <div class="field span-all">
+        <div v-if="!candy" class="field span-all">
           <label class="field-label" :for="id('aliases')">模型别名</label>
           <textarea :id="id('aliases')" v-model="aliases" class="control mono" rows="3" placeholder="my-luna=gpt-5.6-luna" spellcheck="false" :aria-describedby="id('aliases-help')" />
           <span :id="id('aliases-help')" class="help">每行一条：请求名称=指纹库模型ID，用于自定义请求模型名映射到指纹库模型。</span>
@@ -371,7 +391,7 @@ function save() {
         <div class="option" :class="{ on: cfg.protection.enabled }">
           <div class="option-main">
             <ZSwitch :model-value="cfg.protection.enabled" label="确认降智后临时暂停调度" @update:model-value="setProtection" />
-            <span class="help option-help">仅在确认降智后生效。开启会同时关闭系统停用、自动移组、检测前移组和请求拒绝停用。关闭后存量暂停不再自动复检，保留到期或手动解除。</span>
+            <span class="help option-help">仅在确认降智后生效。开启会关闭自动停用、移组和请求拒绝停用。关闭后已有暂停保留至到期或手动解除，不再安排自动复检。</span>
           </div>
         </div>
         <div v-if="!cfg.protection.enabled" class="option" :class="{ on: cfg.autoDisable }">
@@ -387,8 +407,11 @@ function save() {
           </div>
         </div>
       </div>
+      <div v-if="cfg.protection.enabled !== props.config.protection.enabled" class="notice block" role="status">
+        <span>可以直接保存，无需清空队列。已有任务继续检测并保留报告，跳过旧模式尚未执行的自动操作。已发生的停用或移组不会撤销。</span>
+      </div>
       <template v-if="cfg.protection.enabled">
-        <div class="notice tone-warning block"><TriangleAlert :size="15"/><span>请在 CPR 高级设置中核对「账号调度」的绑定范围及失败策略。同一范围只能绑定一个调度插件。到期解除不代表检测已恢复。</span></div>
+        <div class="notice tone-warning block"><TriangleAlert :size="15"/><span>在 CPR「插件管理 → 已安装 → 账号降智检测 → 管理 → 设置 → 高级设置」核对「账号调度」。同一范围只能绑定一个调度插件。业务优先时将「插件失败时」设为「交给后续处理」。到期解除不代表检测已恢复。</span></div>
         <div class="grid">
           <div v-for="f in guardNumbers.slice(0,2)" :key="f.key" class="field">
             <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
@@ -400,10 +423,10 @@ function save() {
         </div>
         <div class="options"><div class="option" :class="{ on: cfg.protection.autoCheck }"><div class="option-main">
           <ZSwitch v-model="cfg.protection.autoCheck" label="启用自动恢复检测" />
-          <span class="help option-help">沿用当前检测参数，共享全局并发。关闭后仍可手动复检，已有期限不会延长。</span>
+          <span class="help option-help">{{ cfg.fastMode ? '极速调度已开启，复检共享动态并发，不单独限流。' : '沿用当前检测参数，在全局并发内限制复检并发。' }}关闭后仍可手动复检，已有期限不会延长。</span>
         </div></div></div>
         <div v-if="cfg.protection.autoCheck" class="grid">
-          <div v-for="f in guardNumbers.slice(2)" :key="f.key" class="field">
+          <div v-for="f in guardNumbers.slice(2,cfg.fastMode ? 4 : undefined)" :key="f.key" class="field">
             <label class="field-label" :for="id(f.key)">{{ f.label }}</label>
             <input :id="id(f.key)" v-model.number="cfg.protection[f.key]" class="control" type="number" min="1" :max="f.max" required>
           </div>
@@ -516,6 +539,8 @@ function save() {
       <dl class="meta-grid">
         <div v-for="item in bankMeta" :key="item.label" class="meta-item"><dt>{{ item.label }}</dt><dd :class="{ mono: item.mono, tabular: !item.mono }" :title="item.value">{{ item.value }}</dd></div>
       </dl>
+      <p v-if="banks.active.hash === banks.builtin.hash" class="help">正在使用插件内置库，无需下载，不占在线指纹库存储空间。</p>
+      <p v-else class="help">当前保留已选指纹库。内置库 <code class="mono">{{ banks.builtin.commit.slice(0, 12) }}</code> · {{ banks.builtin.models.length }} 个模型 · {{ date(banks.builtin.builtAt) }}。点击「恢复内置库」可离线切换。</p>
       <div v-if="banks.update.error" class="notice tone-danger block" role="alert"><CircleAlert :size="15" /><span>{{ banks.update.error }}</span></div>
       <div v-if="banks.update.available" class="update">
         <div class="update-text">

@@ -24,7 +24,7 @@ const HOUR: u64 = 3_600_000;
 const SHARDS: usize = 32;
 const HISTORY_MS: u64 = 7 * 24 * HOUR;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Settings {
     pub enabled: bool,
@@ -485,7 +485,7 @@ impl Protection {
         &mut self,
         h: &HostClient,
         j: &Job,
-        current_revision: u64,
+        compatible: bool,
     ) -> Result<String, PluginFault> {
         let id = &j.account_id;
         let at = j.finished_at.unwrap_or(j.created_at);
@@ -498,7 +498,7 @@ impl Protection {
                 .map_or("stale", |e| e.action.as_str())
                 .into());
         }
-        if j.protection_revision != Some(current_revision) {
+        if !compatible {
             return Ok("stale".into());
         }
         let settings = &j.config.protection;

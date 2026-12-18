@@ -50,7 +50,9 @@ Rust 与前端依赖分别由 `backend/Cargo.lock` 和 `frontend/pnpm-lock.yaml`
 
 发布时同步 `plugin.json`、`backend/Cargo.toml` 和 `frontend/package.json` 中的同一个版本，推送 `v<版本>` 标签。工作流检查版本一致性，等待两个构建任务通过，核对两份安装包及摘要后上传 GitHub Release。安装包名称和 manifest 的 `package.target` 区分架构，插件版本不加架构后缀。
 
-升级 CPR SDK 时，打包工具自动跟随 SDK 提交；验证脚本从源码 manifest 读取预期兼容范围。升级 lm-detector 时，用上游 `sdk/rust/src` 中的 `analysis`、`challenge`、`codec`、`error`、`features`、`ranker` 覆盖 `backend/src/lmfpd/`（把 `crate::` 改为 `super::`），同步 `data.rs` 的解码部分，并用 `https://lm.ikale.io/data/` 的 `bundle.json` 与解压后的 `shared_detector.bin` 替换 `vendor/lmfpd/data/`，更新 `SOURCE.json`。
+升级 CPR SDK 时，打包工具自动跟随 SDK 提交；验证脚本从源码 manifest 读取预期兼容范围。升级 lm-detector 时，将官网 `https://lm.ikale.io/data/` 的 `bundle.json` 与按顺序拼接、zstd 解压并校验 SHA-256 的 `shared_detector.bin` 放在 `vendor/lmfpd/data/`；用 `lmfpd-data` npm 同版本包交叉核对。更新 `SOURCE.json` 的 SDK 提交、数据摘要与版本。把上一版内置库的 `u32 LE 目录长度 + 目录原文 + 检测器` 用 zstd 压缩为 `previous.pack.zst`，将压缩前摘要记入 `previousPackedSha256`。再次升级前评估更老内置副本的引用迁移，不要仅替换文件而留下失效引用。
+
+评分模块来自 `sdk/rust/src` 的 `analysis`、`codec`、`features`、`numeric`、`ranker`、`rerank` 与 `data` 解码部分；保留本项目的挑战模板、序列校验阈值、输入边界及宿主网络/存储。将 `sdk/conformance/analyze.json` 的输入和首位预测、排序分、概率、判定及候选数同步到 `conformance.json`，测试时核对建库时间。除真实大库读写，还须回归双库回退、超限拒绝、重启清理和历史版本升级。
 
 ## 检查与测试
 
