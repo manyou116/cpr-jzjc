@@ -1346,6 +1346,77 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/delete',{'id':active}),{'ok':True,'deleted':1,'skipped':0})
         self.assertNotIn(('jobs',active),self.host.state)
         self.assertNotIn(active,self.host.request('api/bootstrap')['jobs'])
+    def test_capacity_schedule_reserves_room_before_submission(self):
+        self.config(probeMode='candy',triggerErrorCodes=[],maxConcurrency=16,timeoutSeconds=10)
+        active=self.submit();state=self.host.state;control=state['control','main']['value']
+        seed=state['jobs',active]['value'];seed.update(nextAt=int(time.time()*1000)+3600000,createdAt=1)
+        ids=self.pool(247);control['config']['schedule'].update(enabled=True,scope='ids',accountIds=ids)
+        control.update(nextDue=1,scheduleError='previous error')
+        # 1829 occupied slots / 334 distinct accounts. Protect 9 outstanding jobs.
+        seed['accountId']='busy-0'
+        for i in range(1,1829):
+            j=copy.deepcopy(seed);key=f'j-cap-{i:04d}';j.update(id=key,createdAt=i+1)
+            if i<9:j['accountId']=f'busy-{i}'
+            else:j.update(accountId=f'old-{i%325}',status='completed',verdict='no_match',finishedAt=i+2,nextAt=0)
+            control['jobIds'].append(key);state['jobs',key]=dict(value=j,version=1,schema_version=1)
+        self.restart_lease();self.pool(247);self.candy_replies(*(['21']*247));self.host.tick(budget_ms=170000)
+        state=self.host.state;ctrl=state['control','main']['value'];jobs=[v['value'] for (ns,_),v in state.items() if ns=='jobs']
+        self.assertIsNone(ctrl['scheduleError']);self.assertEqual(len(jobs),2000)
+        self.assertEqual(set(ctrl['jobIds']),{j['id'] for j in jobs})
+        self.assertEqual(len([j for j in jobs if j['source']=='schedule']),247)
+        self.assertEqual(len(self.host.executions),247)
+        self.assertIn(active,ctrl['jobIds']);self.assertTrue(all(f'j-cap-{i:04d}' in ctrl['jobIds'] for i in range(1,9)))
+        self.assertNotIn('j-cap-0009',ctrl['jobIds']);self.assertIn('j-cap-0085',ctrl['jobIds'])
+        self.assertEqual(len({j['accountId'] for j in jobs if j['source']!='schedule'}),334)
+        self.restart_lease();self.assertEqual(len(self.host.request('api/jobs')['jobs']),2000)
+
+    def test_capacity_byte_limit_and_replay(self):
+        self.config(probeMode='candy',retentionPerAccount=100)
+        original=self.submit();state=self.host.state;ctrl=state['control','main']['value']
+        seed=state['jobs',original]['value'];seed.update(status='completed',verdict='no_match',createdAt=1,finishedAt=2)
+        # Fill to just below the byte watermark with only 81 reports, oldest is a replay.
+        for n in range(80):
+            key=f'j-large-{n:02d}';j=copy.deepcopy(seed);j.update(id=key,createdAt=n+3,finishedAt=n+4,accountId='other')
+            state['jobs',key]=dict(value=j,version=1,schema_version=1);ctrl['jobIds'].append(key)
+        used=sum(len(raw(v['value'])) for (ns,_),v in state.items() if ns=='jobs')
+        pad=(12*1024*1024-used-5000)//80
+        for n in range(80):state['jobs',f'j-large-{n:02d}']['value']['message']+='X'*pad
+        self.restart_lease();ids=self.pool(25)
+        req=dict(requestId='submit-one',accountIds=ids)
+        result=self.host.request('api/submit',req)['submitted'];self.assertEqual(result[0],original)
+        self.assertEqual(len(result),25);self.assertEqual(self.host.request('api/submit',req)['submitted'],result)
+        self.assertNotIn(('jobs','j-large-00'),self.host.state);self.assertIn(('jobs','j-large-79'),self.host.state)
+        self.assertIn(('jobs',original),self.host.state)
+        self.assertLessEqual(sum(len(raw(v['value'])) for (ns,_),v in self.host.state.items() if ns=='jobs'),12*1024*1024)
+
+    def test_capacity_cannot_fit_without_removing_active(self):
+        self.config(probeMode='candy');seed=self.submit();state=self.host.state
+        for n in range(1999):
+            j=copy.deepcopy(state['jobs',seed]);key=f'j-busy-{n:04d}'
+            j['value'].update(id=key,accountId=f'busy-{n}')
+            if n==0:j['value'].update(status='completed',verdict='no_match',finishedAt=1000)
+            state['jobs',key]=j;state['control','main']['value']['jobIds'].append(key)
+        self.restart_lease();ids=self.pool(3);before=set(self.host.state)
+        err=self.host.request('api/submit',dict(accountIds=ids[1:],requestId='too-many'),ok=False)
+        self.assertIn('本批新增 2 条',str(err));self.assertEqual(set(self.host.state),before)
+        self.assertEqual(len(self.host.state['control','main']['value']['jobIds']),2000)
+        self.assertFalse(self.host.executions)
+
+    def test_capacity_interrupted_delete_does_not_leak_slots(self):
+        self.config(probeMode='candy');ids=self.pool(3)
+        jobs=self.host.request('api/submit',dict(accountIds=ids,requestId='delete-test'))['submitted']
+        self.candy_replies('21','21','21');self.host.tick();original=self.host.callback;deleted=[]
+        def callback(method,p,body):
+            if method=='host.state.delete' and p['namespace']=='jobs':
+                if deleted:raise SimulatedFault('delete interrupted')
+                deleted.append(p['key'])
+            return original(method,p,body)
+        self.host.callback=callback;self.host.request('api/delete',dict(ids=jobs),ok=False)
+        self.restart_lease();state=self.host.state
+        self.assertEqual(set(state['control','main']['value']['jobIds']),set(jobs)-set(deleted))
+        self.assertEqual({k for ns,k in state if ns=='jobs'},set(jobs)-set(deleted))
+        self.assertFalse(self.host.executions)
+
     def test_history_keeps_latest_records_per_account(self):
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit();self.host.tick()

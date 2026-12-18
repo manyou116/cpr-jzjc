@@ -827,13 +827,10 @@ impl Manager {
                 }),
             ));
         }
-        if matches!(input_source, "manual" | "recovery") {
-            self.prune(host).await?;
-        }
-        if self.control.job_ids.len() + selected.iter().filter(|(_, op)| op.is_some()).count()
-            > 2000
-        {
-            return Err(fault("任务数量超过宿主存储容量，请清理旧记录后重试"));
+        // Reserve only genuinely new jobs. Keep all ids already returned by an
+        // idempotent replay, even if they are otherwise due for retention cleanup.
+        if selected.iter().any(|(_, op)| op.is_some()) {
+            self.reserve_jobs(host, &selected).await?;
         }
         let mut submitted = Vec::with_capacity(selected.len());
         let mut chunk = Vec::new();
@@ -875,10 +872,9 @@ impl Manager {
         }
         result
     }
-    async fn finish_batch(&mut self, host: &HostClient) -> Result<(), PluginFault> {
-        let cfg = self.control.config.clone();
-        let first = self.jobs.len();
-        for Intent {
+    // Admission and insertion must measure the very same serialized snapshot.
+    fn queued_job(&self, cfg: &Config, intent: Intent) -> Job {
+        let Intent {
             id,
             account_id,
             account_name,
@@ -886,63 +882,69 @@ impl Manager {
             generation,
             created_at,
             trigger,
-        } in self.control.inserting.clone()
-        {
-            let mut task_config = cfg.clone();
-            // Even after protection is switched off, an outstanding lease may
-            // be checked manually. Never run legacy host mutations on recovery.
-            if generation.is_some() {
-                task_config.auto_disable = false;
-                task_config.auto_move_group = false;
-                task_config.request_rejected_action = RequestRejectedAction::Continue;
-                task_config.trigger_pending_group_id.clear();
-                task_config.trigger_auto_restore = false;
-                if !cfg.protection.enabled {
-                    task_config.protection.renew = false;
-                }
+        } = intent;
+        let mut task_config = cfg.clone();
+        // Even after protection is switched off, an outstanding lease may
+        // be checked manually. Never run legacy host mutations on recovery.
+        if generation.is_some() {
+            task_config.auto_disable = false;
+            task_config.auto_move_group = false;
+            task_config.request_rejected_action = RequestRejectedAction::Continue;
+            task_config.trigger_pending_group_id.clear();
+            task_config.trigger_auto_restore = false;
+            if !cfg.protection.enabled {
+                task_config.protection.renew = false;
             }
-            let job = Job {
-                cached_at: None,
-                id: id.clone(),
-                account_id,
-                account_name,
-                source,
-                status: "queued".into(),
-                verdict: String::new(),
-                message: trigger.as_ref().map_or_else(
-                    || "等待检测".into(),
-                    |t| format!("请求日志出现 {}，已自动排队检测", t.code),
-                ),
-                created_at,
-                finished_at: None,
-                next_at: 0,
-                protection_revision: (cfg.protection.enabled || generation.is_some())
-                    .then_some(self.control.config_revision),
-                mode_revision: self.control.mode_revision,
-                protection_generation: generation,
-                protection_action: None,
-                protection_window: None,
-                config: task_config,
-                bank_hash: None,
-                bank_commit: None,
-                engine_commit: banks::engine_commit(),
-                identity: None,
-                rounds: vec![],
-                samples: vec![],
-                challenges: vec![],
-                attempts: vec![],
-                round_attempts: 0,
-                consecutive: 0,
-                low_retries_used: 0,
-                pending_probe: false,
-                pending_outcome: None,
-                disable_state: "none".into(),
-                disable_error: None,
-                group_state: "none".into(),
-                group_error: None,
-                trigger_group_verified: false,
-                trigger,
-            };
+        }
+        Job {
+            cached_at: None,
+            id,
+            account_id,
+            account_name,
+            source,
+            status: "queued".into(),
+            verdict: String::new(),
+            message: trigger.as_ref().map_or_else(
+                || "等待检测".into(),
+                |t| format!("请求日志出现 {}，已自动排队检测", t.code),
+            ),
+            created_at,
+            finished_at: None,
+            next_at: 0,
+            protection_revision: (cfg.protection.enabled || generation.is_some())
+                .then_some(self.control.config_revision),
+            mode_revision: self.control.mode_revision,
+            protection_generation: generation,
+            protection_action: None,
+            protection_window: None,
+            config: task_config,
+            bank_hash: None,
+            bank_commit: None,
+            engine_commit: banks::engine_commit(),
+            identity: None,
+            rounds: vec![],
+            samples: vec![],
+            challenges: vec![],
+            attempts: vec![],
+            round_attempts: 0,
+            consecutive: 0,
+            low_retries_used: 0,
+            pending_probe: false,
+            pending_outcome: None,
+            disable_state: "none".into(),
+            disable_error: None,
+            group_state: "none".into(),
+            group_error: None,
+            trigger_group_verified: false,
+            trigger,
+        }
+    }
+    async fn finish_batch(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        let cfg = self.control.config.clone();
+        let first = self.jobs.len();
+        for intent in self.control.inserting.clone() {
+            let job = self.queued_job(&cfg, intent);
+            let id = job.id.clone();
             // A deterministic key makes replay after an interrupted submission idempotent.
             let old = host::state_get(host, "jobs", &id).await?;
             if let Some(old) = old {
@@ -1032,17 +1034,52 @@ impl Manager {
         for id in removed {
             self.history.remove(id);
         }
-        self.history.flush(host).await?;
+        // Keep the durable list until the actual records have been retired.
+        // On interruption load() drops missing keys and reindexes survivors.
+        // The opposite order leaks unindexed records against the host quota.
+        if let Err(e) = self.history.flush(host).await {
+            self.loaded = false;
+            return Err(e);
+        }
+        for id in removed {
+            if let Err(e) = host::state_delete(host, "jobs", id).await {
+                self.loaded = false;
+                return Err(e);
+            }
+        }
         self.control.job_ids.retain(|id| !removed.contains(id));
         self.write_control(host).await?;
         self.jobs.retain(|(j, _)| !removed.contains(&j.id));
         self.progress.remove(removed);
-        for id in removed {
-            host::state_delete(host, "jobs", id).await?;
-        }
         Ok(())
     }
     async fn prune(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        self.reserve_jobs(host, &[]).await
+    }
+    async fn reserve_jobs(
+        &mut self,
+        host: &HostClient,
+        selected: &[(String, Option<Intent>)],
+    ) -> Result<(), PluginFault> {
+        const LIMIT: usize = 2000;
+        // Leave 4 MiB of the host's 16 MiB for live challenge data and receipts.
+        const WATERMARK: usize = 12 * 1024 * 1024;
+        let mut incoming = 0usize;
+        let mut pending_bytes = 0usize;
+        let mut replay = BTreeSet::new();
+        for (id, intent) in selected {
+            if let Some(intent) = intent {
+                let j = self.queued_job(&self.control.config, intent.clone());
+                let size = serde_json::to_vec(&j).unwrap().len();
+                if size > 250_000 {
+                    return Err(fault("单条任务超过存储上限，请缩减配置"));
+                }
+                incoming += 1;
+                pending_bytes += size;
+            } else {
+                replay.insert(id);
+            }
+        }
         let keep = self.control.config.retention_per_account.max(1) as usize;
         let live: BTreeMap<_, _> = self.jobs.iter().map(|(j, _)| (&j.id, j)).collect();
         let mut order: Vec<_> = self
@@ -1068,22 +1105,42 @@ impl Manager {
             .collect();
         order.sort_by_key(|x| std::cmp::Reverse(x.2));
         let mut seen = BTreeMap::new();
-        let mut expired = BTreeSet::new();
         let mut removed = BTreeSet::new();
-        let mut bytes = 0usize;
+        let mut candidates = Vec::new();
+        let mut bytes = pending_bytes;
         for &(id, account, _, size, protected) in &order {
             let n = seen.entry(account).or_insert(0);
             *n += 1;
-            if *n > keep && !protected {
-                expired.insert(id);
+            if !protected && !replay.contains(id) {
+                if *n > keep {
+                    removed.insert(id.clone());
+                    continue;
+                }
+                candidates.push((id, size, *n == 1));
             }
             bytes += size;
         }
-        for &(id, _, _, size, protected) in order.iter().rev() {
-            if !protected && (bytes > 12 * 1024 * 1024 || expired.contains(id)) {
-                bytes = bytes.saturating_sub(size);
+        let mut count = self.control.job_ids.len() + incoming - removed.len();
+        // Oldest first, preferring accounts with more than one record. Only
+        // consider singletons if duplicates cannot satisfy the whole batch.
+        for last in [false, true] {
+            for &(id, size, latest) in candidates.iter().rev() {
+                if count <= LIMIT && bytes <= WATERMARK {
+                    break;
+                }
+                if last != latest {
+                    continue;
+                }
                 removed.insert(id.clone());
+                count -= 1;
+                bytes = bytes.saturating_sub(size);
             }
+        }
+        // Never partially prune a batch that cannot fit even after reclamation.
+        if incoming > 0 && (count > LIMIT || bytes > WATERMARK) {
+            return Err(fault(format!(
+                "本批新增 {incoming} 条，活动任务或待处理记录占用过多空间，请等待队列完成或减小批次（上限 {LIMIT} 条）"
+            )));
         }
         if !removed.is_empty() {
             self.remove_jobs(host, &removed).await?;
