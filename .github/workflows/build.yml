@@ -84,7 +84,7 @@ jobs:
           python3 - <<'PY'
           import subprocess, sys, tarfile, tempfile
           from pathlib import Path
-          packages = list(Path('dist').glob('*.tar.gz'))
+          packages = list(Path('dist').glob('*-unknown-linux-gnu.tar.gz'))
           assert len(packages) == 1
           with tempfile.TemporaryDirectory() as directory:
               with tarfile.open(packages[0]) as archive:
@@ -127,13 +127,17 @@ jobs:
           from pathlib import Path
           manifest = json.loads(Path('plugin.json').read_text())
           directory = Path('dist/release')
+          import sys
+          sys.path.insert(0, 'scripts')
+          from package_prerelease import LINES
           expected = set()
           for target in ('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'):
-              name = f"{manifest['publisher']}.{manifest['name']}-{manifest['version']}-{target}.tar.gz"
-              package = directory / name
-              checksum = package.with_name(name + '.sha256')
-              assert checksum.read_text().split()[0] == hashlib.sha256(package.read_bytes()).hexdigest()
-              expected.update((package, checksum))
+              for suffix in ('', *(f'-cpr-{line}-pre' for line in LINES)):
+                  name = f"{manifest['publisher']}.{manifest['name']}-{manifest['version']}-{target}{suffix}.tar.gz"
+                  package = directory / name
+                  checksum = package.with_name(name + '.sha256')
+                  assert checksum.read_text().split()[0] == hashlib.sha256(package.read_bytes()).hexdigest()
+                  expected.update((package, checksum))
           assert set(directory.iterdir()) == expected, 'Release must contain both targets'
           PY
       - name: Publish release assets

@@ -7,11 +7,11 @@
 
 # CPR 账号降智检测
 
-**二开 2.1.35** 直接在账户列表和报告中[查看同账户历史趋势](docs/usage.md#账户与检测报告)。[极速调度](docs/usage.md#极速调度)不再复用任何账户的检测结果，每次新检测都请求模型。支持 [糖果题快检](docs/usage.md#糖果题快检)、批量移组与 CPR `3.67.0-alpha.1`。默认仍使用模型指纹检测，保留 83 个模型和[限时降智保护与恢复复检](docs/usage.md#确认后处理)。[升级说明](docs/releases/v2.1.35.md)。本地安装包见 `dist/`，上游 Release 链接不包含本次改动。
+**二开 2.1.36** 直接在账户列表和报告中[查看同账户历史趋势](docs/usage.md#账户与检测报告)。[极速调度](docs/usage.md#极速调度)不再复用任何账户的检测结果，每次新检测都请求模型。支持 [糖果题快检](docs/usage.md#糖果题快检)、批量移组与 CPR `3.67.0-alpha.1`。默认仍使用模型指纹检测，保留 83 个模型和[限时降智保护与恢复复检](docs/usage.md#确认后处理)。[升级说明](docs/releases/v2.1.36.md)。本地安装包见 `dist/`，上游 Release 链接不包含本次改动。
 
 [![Release](https://img.shields.io/github/v/release/Victor-Tau/cpr-jzjc)](https://github.com/Victor-Tau/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![CPR 3.66.0-dev 至 3.67.0-alpha.1](https://img.shields.io/badge/CPR-3.66.0--dev_to_3.67.0--alpha.1-2563eb.svg)](CHANGELOG.md#宿主兼容性)
+[![CPR 正式版 3.54.0 起](https://img.shields.io/badge/CPR-3.54.0%2B-2563eb.svg)](CHANGELOG.md#宿主兼容性)
 
 在 **Codex Proxy RS（CPR）** 管理页面中，批量检测账户的模型输出、查看指纹匹配结果，并按自定义规则执行复测、定时检查和账户处理。项目使用 [lm-detector](https://github.com/Ikaleio/lm-detector) 的数字指纹方法与参考库
 
@@ -52,8 +52,8 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.35（二开）** |
-| CPR 宿主 | `>=3.66.0-dev, <=3.67.0-alpha.1`，使用 3.66.0-rc.1 SDK 构建 |
+| 插件版本 | **2.1.36（二开）** |
+| CPR 宿主 | 正式版 `>=3.54.0`，不设上限；预发布版按数字版本线选包。使用 3.66.0-rc.1 SDK 构建 |
 | 平台 | **Linux x86_64 / ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
 | 评分内核 | lm-detector Rust 原生实现，内置参考库与检测器，无需 Python 或额外服务 |
@@ -62,7 +62,7 @@
 
 ### 首次安装
 
-1. 按宿主 CPU 选择 `personal.modeltrace-health-2.1.35-x86_64-unknown-linux-gnu.tar.gz` 或 `personal.modeltrace-health-2.1.35-aarch64-unknown-linux-gnu.tar.gz`，可用同名 `.sha256` 文件校验。
+1. 正式版按宿主 CPU 选择 `personal.modeltrace-health-2.1.36-x86_64-unknown-linux-gnu.tar.gz` 或 `personal.modeltrace-health-2.1.36-aarch64-unknown-linux-gnu.tar.gz`，可用同名 `.sha256` 文件校验。预发布宿主按数字部分选择 `-cpr-X.Y.Z-pre.tar.gz` 后缀，例如 `3.66.1-rc.1` 选 `-cpr-3.66.1-pre.tar.gz`，`3.67.0-alpha.1` 选 `-cpr-3.67.0-pre.tar.gz`。同一实例只装匹配的一份。
 2. 在 CPR 中打开「插件管理 → 安装插件 → 上传包」，上传下载的安装包并启用。
 3. 打开「账号降智检测 → 参数配置」，选择已有计量 Key，确认请求模型及判定规则，点击「保存全部参数」。
 4. 回到「账户检测」，先选择一个账户执行检测，在报告中查看结果，再按需启用批量检测或定时检查。
@@ -75,7 +75,7 @@
 
 ### 更新现有实例
 
-在 CPR 中将现有实例切换到 2.1.35，保留原有配置、检测历史和暂停记录。使用 3.67.0-alpha.1 的宿主需要切换到兼容的新包后启动，旧包的版本声明不会随代码更新。新安装默认关闭临时暂停，核对调度绑定后，可在「参数配置 → 降智处理」开启。
+在 CPR 中将现有实例切换到 2.1.36，保留原有配置、检测历史和暂停记录。使用 3.67.0-alpha.1 的宿主需要切换到兼容的新包后启动，旧包的版本声明不会随代码更新。新安装默认关闭临时暂停，核对调度绑定后，可在「参数配置 → 降智处理」开启。
 
 [2.1.19](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.19) 支持日志触发检测未降智后自动移回正常分组（默认关闭）。账户列表支持表头排序和订阅配色，参数配置改为单卡片切换。详见[发行说明](docs/releases/v2.1.19.md)。
 

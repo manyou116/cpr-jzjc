@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+from package_prerelease import requirement
 from pathlib import Path
 import subprocess
 import sys
@@ -21,6 +23,8 @@ def validate_elf(header, target):
 package = Path(sys.argv[1]).resolve()
 source_manifest = json.loads((Path(__file__).resolve().parents[1]/'plugin.json').read_text())
 target = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("CPR_TARGET", "x86_64-unknown-linux-gnu")
+if match := re.search(r'-cpr-([0-9.]+)-pre[.]tar[.]gz$', package.name):
+    source_manifest['engines']['codex-proxy-rs'] = requirement(match[1])
 if target not in TARGETS:
     raise SystemExit(f"Unsupported target: {target}")
 digest = hashlib.sha256(package.read_bytes()).hexdigest()

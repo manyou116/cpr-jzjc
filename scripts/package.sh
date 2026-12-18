@@ -31,3 +31,7 @@ fi
 cpr-plugin package --manifest plugin.json --binary "backend/target/$target/release/modeltrace-health" --target "$target" --resource-map web=frontend/dist --output-dir dist
 task_version="$(python3 -c 'import json; print(json.load(open("plugin.json"))["version"])')"
 python3 scripts/verify_artifact.py "dist/personal.modeltrace-health-${task_version}-${target}.tar.gz" "$target"
+python3 scripts/package_prerelease.py --target "$target" --binary "backend/target/$target/release/modeltrace-health"
+for variant in dist/personal.modeltrace-health-"$task_version"-"$target"-cpr-*-pre.tar.gz; do
+  python3 scripts/verify_artifact.py "$variant" "$target"
+done
