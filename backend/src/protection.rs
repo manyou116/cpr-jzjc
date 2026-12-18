@@ -306,6 +306,8 @@ pub struct Protection {
     pub filter: Arc<Filter>,
     pub records: Records,
     versions: [Option<u64>; SHARDS],
+    display_dirty: bool,
+    display_unsupported: bool,
     pub error: Option<String>,
 }
 fn bucket(id: &str) -> usize {
@@ -325,6 +327,48 @@ impl Protection {
             self.filter.changed();
         }
     }
+    /// 仅在管理或维护调用内同步已提交的名单，选号路径不等待宿主
+    pub async fn sync_display(&mut self, h: &HostClient) {
+        use std::time::Duration;
+        if !self.display_dirty
+            || self.display_unsupported
+            || h.remaining_budget()
+                .is_none_or(|budget| budget < Duration::from_secs(1))
+        {
+            return;
+        }
+        let t = now();
+        let pauses: Vec<_> = self
+            .records
+            .iter()
+            .filter(|(_, lease)| lease.active(t))
+            .map(|(id, lease)| {
+                json!({
+                    "account_id": id,
+                    "reason": "确认降智，临时暂停调度",
+                    "started_at_ms": lease.first_paused_at,
+                    "until_ms": lease.paused_until,
+                })
+            })
+            .collect();
+        let Ok(payload) = serde_json::to_vec(&pauses) else {
+            return;
+        };
+        let report = h.call("host.scheduler.publish_pauses", json!({}), payload);
+        // 旧宿主或局部绑定只尝试一次，临时故障留到下轮重试
+        match tokio::time::timeout(Duration::from_millis(300), report).await {
+            Ok(Ok(_)) => self.display_dirty = false,
+            Ok(Err(error)) => {
+                self.display_unsupported = matches!(
+                    error.into_plugin_fault().code,
+                    gateway_plugin_sdk::ErrorCode::Unsupported
+                        | gateway_plugin_sdk::ErrorCode::PermissionDenied
+                );
+            }
+            Err(_) => {}
+        }
+    }
+
     pub async fn load(&mut self, h: &HostClient) -> Result<(), PluginFault> {
         let mut data = Records::default();
         let mut versions = [None; SHARDS];
@@ -339,6 +383,12 @@ impl Protection {
                 *version = Some(r.version);
             }
         }
+        let t = now();
+        self.display_dirty |= self
+            .records
+            .iter()
+            .chain(data.iter())
+            .any(|(_, lease)| lease.active(t));
         self.records = data;
         self.versions = versions;
         self.filter.update_view(&self.records, &self.error);
@@ -377,6 +427,9 @@ impl Protection {
             keep
         });
         let version = host::state_put(h, "protection", &key(n), &page, self.versions[n]).await?;
+        self.display_dirty |= changes
+            .iter()
+            .any(|(id, until)| self.active(id).map(|lease| lease.paused_until) != *until);
         self.versions[n] = Some(version);
         self.records.0[n] = Arc::new(page);
         Ok(changes)

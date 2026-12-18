@@ -351,6 +351,7 @@ async fn run_queue(
         m.instance_id = instance_id.to_owned();
         let mut m = manager::Runner::new(manager, m);
         let result = m.tick(host, budget, window, maintenance && first).await;
+        m.protection.sync_display(host).await;
         first = false;
         guard.armed = false;
         let delay = match result {
@@ -498,7 +499,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         flag: reload_signal.clone(),
                         armed: true,
                     };
+                    let host = call.host.clone();
                     let result = handle(&mut m, call).await;
+                    m.protection.sync_display(&host).await;
                     guard.armed = false;
                     if result.is_err() && m.execution.try_lock().is_ok() {
                         m.loaded = false;

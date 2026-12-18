@@ -64,6 +64,7 @@ def model_reply(count=330):
 class Host:
     def __init__(self, binary=BINARY, state=None, protocol_version=7):
         self.protocol_version=protocol_version
+        self.pause_reports=[]
         self.send_lock=threading.Lock();self.timers=[]
         self.account_pages=[];self.reads=[];self.writes=[]
         self.replies={};self.scheduling=[];self.pending_callbacks={};self.schedule_epochs={};self.suspended=set()
@@ -196,6 +197,10 @@ class Host:
         s='stream-'+str(len(self.streams));self.streams[s]=[body];return s
 
     def callback(self,method,p,body):
+        if method=='host.scheduler.publish_pauses':
+            assert p=={}
+            self.pause_reports.append(json.loads(body))
+            return {},b'null'
         if method=='host.state.get':self.reads.append((p['namespace'],p['key']));return {'record':copy.deepcopy(self.state.get((p['namespace'],p['key'])))},b''
         if method=='host.state.put':
             key=(p['namespace'],p['key']);previous=self.state.get(key)
@@ -437,6 +442,33 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/report?id='+current)['status'],'completed')
         self.assertEqual(self.host.request('api/report?id='+new)['status'],'cancelled')
 
+    def test_protection_optional_host_callback(self):
+        self.confirmed_config(protection={'enabled':True})
+        original=self.host.callback;calls=[]
+        def unsupported(method,p,body):
+            if method=='host.scheduler.publish_pauses':
+                calls.append(method);raise SimulatedFault('unsupported',code='unsupported')
+            return original(method,p,body)
+        self.host.callback=unsupported
+        self.submit();self.host.tick();lease=self.lease()
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        self.host.request('api/protection/release',{'expected':{'acct-test':lease['lastJobId']}})
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.assertEqual(len(calls),1)
+
+    def test_protection_display_retry_outside_scheduler(self):
+        self.confirmed_config(protection={'enabled':True})
+        original=self.host.callback;calls=[]
+        def fail_once(method,p,body):
+            if method=='host.scheduler.publish_pauses' and not calls:
+                calls.append(method);raise SimulatedFault('busy',code='capacity')
+            return original(method,p,body)
+        self.host.callback=fail_once
+        self.submit();self.host.tick()
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        self.assertFalse(self.host.pause_reports)
+        self.host.tick();self.assertEqual(self.host.pause_reports[-1][0]['account_id'],'acct-test')
+
     def test_protection_scheduler_and_recovery(self):
         self.confirmed_config(protection={'enabled':True})
         job=self.submit()
@@ -445,6 +477,7 @@ class Integration(unittest.TestCase):
         first=self.lease()
         self.assertEqual(self.submit(),job)
         self.assertEqual(first['lastJobId'],job)
+        self.assertEqual(self.host.pause_reports,[[dict(account_id='acct-test',reason='确认降智，临时暂停调度',started_at_ms=first['firstPausedAt'],until_ms=first['pausedUntil'])]])
         self.assertEqual(first['pausedUntil']-first['firstPausedAt'],43200000)
         self.assertEqual(first['nextCheckAt']-first['firstPausedAt'],1800000)
         self.assertEqual(self.schedule_decision(),{'decision':'delegate_filtered','exclude_account_ids':['acct-test']})
@@ -453,6 +486,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/protection/status')['filtered'],1)
         self.host.request('api/delete',{'id':job})
         self.restart_lease(nextCheckAt=1)
+        self.assertEqual(self.host.pause_reports[-1][0]['until_ms'],first['pausedUntil'])
         self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
         # Make the request model exempt under the existing detector rules.
         target=json.loads(self.host.bank)['models'][0]['id']
@@ -461,6 +495,7 @@ class Integration(unittest.TestCase):
         self.assertEqual([p['account_id'] for p,_ in self.host.executions],['acct-test'])
         recovered=self.host.request('api/jobs')['jobs'][0]
         self.assertEqual((recovered['source'],recovered['verdict'],recovered['protectionAction']),('recovery','no_match','recovered'))
+        self.assertEqual(self.host.pause_reports[-1],[])
         self.assertEqual(self.schedule_decision()['decision'],'delegate')
         self.assertEqual(self.host.updates,[])
 
@@ -495,6 +530,7 @@ class Integration(unittest.TestCase):
         self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick();first=self.lease()
         self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'new'});self.host.tick()
         lease=self.lease();self.assertGreater(lease['pausedUntil'],first['pausedUntil']);self.assertEqual(lease['renewCount'],1)
+        self.assertEqual(self.host.pause_reports[-1][0]['until_ms'],lease['pausedUntil'])
         self.host.request('api/protection/recheck',{'accountIds':['acct-test'],'requestId':'late'})
         self.host.request('api/protection/release',{'expected':{'acct-test':lease['lastJobId']}})
         self.host.tick();self.assertEqual(len(self.host.executions),2)
@@ -540,6 +576,7 @@ class Integration(unittest.TestCase):
         self.assertTrue(all(r['recheckCount']==1 for r in updated))
         result=self.host.request('api/protection/release',{'expected':{r['accountId']:r['lastJobId'] for r in updated}})
         self.assertEqual(result['released'],2);self.assertEqual(self.schedule_decision(ids)['decision'],'delegate')
+        self.assertEqual(self.host.pause_reports[-1],[])
 
     def test_protection_no_log_or_schedule_duplicates_and_no_host_enable(self):
         cfg=self.confirmed_config(protection={'enabled':True})
