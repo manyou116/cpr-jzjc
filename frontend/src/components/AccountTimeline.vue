@@ -2,14 +2,17 @@
 import { computed, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, History } from '@lucide/vue'
 import { active, date, percent, verdict } from '../api'
+import { protectionActions } from '../protection'
 import type { Job } from '../types'
 
 // Ordered newest first. Use only the loaded summary index, never fetch a report per row.
 const props = defineProps<{ rows: Job[]; current?: string; busy: boolean; compact?: boolean }>()
-const emit = defineEmits<{ open: [id: string] }>()
+const emit = defineEmits<{ open: [id: string]; preview: [active:boolean] }>()
 const expanded = ref(false)
 const recent = computed(() => props.rows.slice(0,10).reverse())
-const index = computed(() => props.rows.findIndex(j=>j.id===props.current))
+const selectedSummary=ref<Job>()
+const selectedId=computed(()=>selectedSummary.value?.id ?? props.current)
+const index = computed(() => props.rows.findIndex(j=>j.id===selectedId.value))
 const visible = computed(() => {
   if (expanded.value) return props.rows
   const start = Math.max(0,Math.min(index.value-2,props.rows.length-5))
@@ -44,7 +47,12 @@ const shortTime=(j:Job)=>{
 }
 const duration=(j:Job)=>j.requestMs==null || j.cachedAt ? '—' : j.requestMs<1000 ? `${j.requestMs} ms` : `${(j.requestMs/1000).toFixed(1)} 秒`
 const hint=(j:Job)=>[date(timestamp(j)),source(j),verdict(result(j)),evidence(j),duration(j)].filter(x=>x!=='—').join(' · ')
-function select(j?:Job){ if(j && j.id!==props.current && !props.busy) emit('open',j.id) }
+function select(j?:Job){
+  if(!j || props.busy) return
+  selectedSummary.value=j.summaryOnly ? j : undefined
+  emit('preview',!!j.summaryOnly)
+  if(!j.summaryOnly && j.id!==props.current) emit('open',j.id)
+}
 const list=ref<HTMLElement>()
 watch([index,expanded],()=>{
   const el=list.value, selected=el?.querySelector<HTMLElement>('[aria-current="true"]')
@@ -78,13 +86,22 @@ watch([index,expanded],()=>{
     <template v-if="!compact">
       <div class="tl-grid tl-labels"><span>检测时间</span><span>来源</span><span>结果</span><span>回答 / 指纹结果</span><span title="本次任务各次请求耗时之和，不含排队和重试间隔">请求耗时</span></div>
       <div ref="list" class="tl-list">
-        <button v-for="j in visible" :key="j.id" type="button" class="tl-grid tl-row" :aria-current="current===j.id?'true':undefined" :disabled="busy" @click="select(j)">
+        <button v-for="j in visible" :key="j.id" type="button" class="tl-grid tl-row" :aria-current="selectedId===j.id?'true':undefined" :disabled="busy" @click="select(j)">
           <time :title="date(timestamp(j))" class="tabular">{{ shortTime(j) }}</time>
-          <span>{{ source(j) }}</span>
+          <span>{{ source(j) }}<small v-if="j.summaryOnly"> · 摘要</small></span>
           <span class="pill sm dot" :class="`tone-${tone(j)}`">{{ verdict(result(j)) }}</span>
           <span class="tl-answer">{{ evidence(j) }}</span>
           <span class="tabular">{{ duration(j) }}</span>
         </button>
+      </div>
+      <div v-if="selectedSummary" class="tl-summary" role="status">
+        <strong>历史摘要 · {{ date(timestamp(selectedSummary)) }}</strong>
+        <span>{{ source(selectedSummary) }} · {{ verdict(result(selectedSummary)) }} · {{ evidence(selectedSummary) }} · {{ duration(selectedSummary) }}</span>
+        <span v-if="selectedSummary.protectionAction">调度保护：{{ protectionActions[selectedSummary.protectionAction] }}</span>
+        <span v-if="selectedSummary.message">{{ selectedSummary.message }}</span>
+        <span v-if="selectedSummary.failure">{{ [selectedSummary.failure.classification,selectedSummary.failure.code,selectedSummary.failure.httpStatus].filter(Boolean).join(' · ') }}</span>
+        <small>此条仅保留摘要，没有完整请求记录。</small>
+        <button v-if="current" type="button" class="tl-more" @click="select(rows.find(j=>j.id===current))">返回当前报告</button>
       </div>
       <button v-if="rows.length>5" type="button" class="tl-more" :aria-expanded="expanded" @click="expanded=!expanded">{{ expanded?'收起历史':`展开全部 ${rows.length} 条` }}</button>
     </template>
@@ -92,6 +109,7 @@ watch([index,expanded],()=>{
 </template>
 
 <style scoped>
+.tl-summary{display:grid;gap:5px;padding:12px 16px;background:var(--z-color-fill,#8080800d);overflow-wrap:anywhere}
 .timeline{border:1px solid var(--z-color-border,#d8e0ea);border-radius:var(--z-border-radius-lg,12px);overflow:hidden;color:var(--z-color-text,#0e1726);font-size:13px}
 .tl-head,.tl-head strong,.tl-nav,.tl-line,.tl-counts,.track,.tl-nav button{display:flex;align-items:center;gap:8px}
 .tl-head,.tl-line,.tl-counts{flex-wrap:wrap}

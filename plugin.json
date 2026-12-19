@@ -3,7 +3,7 @@
   "publisher": "personal",
   "name": "modeltrace-health",
   "displayName": "账号降智检测",
-  "version": "2.1.42",
+  "version": "2.1.43",
   "description": "模型指纹检测、糖果题快检、自动复测与限时调度保护",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.54.0" },
@@ -19,6 +19,7 @@
     "legal/THIRD_PARTY.txt": "text/plain"
   },
   "state": [
+    { "namespace": "timeline", "schemaVersion": 1, "schema": { "type": "string" }, "maximumRecords": 10000, "maximumBytes": 16777216, "maximumValueBytes": 262144, "migratesFrom": [] },
     { "namespace": "summaries", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 32, "maximumBytes": 8388608, "maximumValueBytes": 262144, "migratesFrom": [] },
     { "namespace": "protection", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 32, "maximumBytes": 8388608, "maximumValueBytes": 262144, "migratesFrom": [] },
     { "namespace": "control", "schemaVersion": 1, "schema": { "type": "object" }, "maximumRecords": 16, "maximumBytes": 1048576, "maximumValueBytes": 262144, "migratesFrom": [] },

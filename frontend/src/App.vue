@@ -180,10 +180,25 @@ const jobOf = (a: Account) => {
   const rows=byAccount.value.get(a.id)
   return stageFilter.value ? rows?.find(j=>j.status===stageFilter.value) : rows?.[0]
 }
+const previewSummary = ref(false)
+const archiveRows = shallowRef<Job[]>([])
+const archiveError = ref('')
+const archiveOnly = ref(false)
+const archiveName = ref('')
+async function openHistory(a:Account) {
+  await action(async()=>{
+    archiveRows.value=(await api.timeline(a.id)).rows
+    archiveName.value=a.email || a.name
+    archiveOnly.value=true
+  })
+}
 const reportRows = computed(() => {
   const r=report.value
   if(!r) return []
-  const rows=byAccount.value.get(r.accountId) ?? []
+  const current=byAccount.value.get(r.accountId) ?? []
+  const ids=new Set(current.map(j=>j.id))
+  const rows=[...current,...archiveRows.value.filter(j=>j.accountId===r.accountId && j.summaryOnly && !ids.has(j.id))]
+    .sort((a,b)=>b.createdAt-a.createdAt).slice(0,config.value?.retentionPerAccount ?? 100)
   // Old index entries have no latency. Use available diagnostics only for the open report.
   if(!r.attempts.length || r.cachedAt || isActive(r.status) || rows.find(j=>j.id===r.id)?.requestMs!=null) return rows
   let ms=0
@@ -594,6 +609,15 @@ async function openReport(id:string) {
   await action(async () => {
     const next=await api.report(id)
     if(switching && !reportOpen.value) return
+    if(!switching || report.value?.accountId!==next.accountId || report.value?.id===id){
+      archiveError.value=''
+      archiveRows.value=[]
+      try { archiveRows.value=(await api.timeline(next.accountId)).rows }
+      catch { archiveError.value='较早的历史摘要暂时无法读取，仍可查看完整报告。' }
+      if(switching && !reportOpen.value) return
+    }
+    previewSummary.value=false
+    archiveOnly.value=false
     report.value=next
     roundIndex.value=0
     reportOpen.value=true
@@ -838,6 +862,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <ZButton v-if="config?.normalGroupId && !paused(row.id)" size="small" :disabled="!canMoveGroup(row, config.normalGroupId)" :title="groupName(config.normalGroupId)" @click="moveAccountGroup(row, 'normal', config.normalGroupId)">移回正常</ZButton>
               <ZButton v-if="config?.targetGroupId && !paused(row.id)" size="small" :disabled="!canMoveGroup(row, config.targetGroupId)" :title="groupName(config.targetGroupId)" @click="moveAccountGroup(row, 'degraded', config.targetGroupId)">移入降智</ZButton>
               <ZButton v-if="jobOf(row)" size="small" variant="text" :disabled="busy" @click="openReport(jobOf(row)!.id)">报告</ZButton>
+              <ZButton v-else size="small" variant="text" :disabled="busy" @click="openHistory(row)">历史</ZButton>
             </div>
           </template>
         </ZTable>
@@ -1004,9 +1029,14 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       <template #footer><ZButton :disabled="busy" @click="deleteOpen=false">取消</ZButton><ZButton type="danger" :loading="busy" @click="removeSelected">删除 {{ deleteIds.length }} 条</ZButton></template>
     </ZDialog>
 
+    <ZDialog v-model="archiveOnly" title="账户检测历史" width="54rem">
+      <p class="help">{{ archiveName }}</p>
+      <AccountTimeline v-if="archiveRows.length" :rows="archiveRows" :busy="busy" @open="openReport" />
+      <p v-else class="help">暂无保留的检测记录</p>
+    </ZDialog>
     <ZDialog v-model="reportOpen" title="检测报告" width="60rem">
       <div v-if="report" class="rpt">
-        <section class="rpt-summary">
+        <section v-show="!previewSummary" class="rpt-summary">
           <div class="rpt-who">
             <span class="avatar" aria-hidden="true">{{ (report.accountName || '?').slice(0,1).toUpperCase() }}</span>
             <div class="rpt-who-text">
@@ -1048,7 +1078,10 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </dl>
         </section>
 
-        <AccountTimeline :key="report.accountId" :rows="reportRows" :current="report.id" :busy="busy" @open="openReport" />
+        <p v-if="archiveError" class="help text-warning">{{ archiveError }}</p>
+        <strong v-if="previewSummary">{{ report.accountName }} · 历史摘要</strong>
+        <AccountTimeline :key="report.accountId" :rows="reportRows" :current="report.id" :busy="busy" @preview="previewSummary=$event" @open="openReport" />
+        <template v-if="!previewSummary">
 
         <section v-if="report.trigger" class="rpt-trigger" aria-label="触发来源">
           <div class="rpt-trigger-head"><Zap :size="15" aria-hidden="true" /><b>触发来源</b><span class="pill tone-warning trigger-code">{{ typeof report.trigger.code === 'number' ? `HTTP ${report.trigger.code}` : report.trigger.code }}</span><span class="rpt-trigger-time" :title="date(report.trigger.observedAt)">{{ when(report.trigger.observedAt) }}观察到</span></div>
@@ -1138,6 +1171,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             </ol>
           </details>
         </div>
+        </template>
       </div>
     </ZDialog>
   </main>

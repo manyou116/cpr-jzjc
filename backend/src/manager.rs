@@ -84,6 +84,8 @@ pub struct Control {
     // Durable migration intent, replayed after a cancelled/partial multi-shard save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     promote_at: Option<u64>,
+    #[serde(default)]
+    tiered_history: bool,
     pub job_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inserting: Vec<Intent>,
@@ -133,6 +135,7 @@ impl Default for Control {
             config_revision: 0,
             mode_revision: None,
             promote_at: None,
+            tiered_history: true,
             job_ids: vec![],
             inserting: vec![],
             active_bank: b.hash.clone(),
@@ -336,6 +339,13 @@ impl Manager {
         self.finish_promotion(host).await?;
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
         self.control.config.retention_days = HISTORY_RETENTION_DAYS;
+        // Upgrade the previous default once; preserve custom settings and subsequent edits.
+        if !self.control.tiered_history {
+            if self.control.config.retention_per_account == 10 {
+                self.control.config.retention_per_account = DEFAULT_RETENTION_PER_ACCOUNT;
+            }
+            self.control.tiered_history = true;
+        }
         self.history.load(host, &self.control.job_ids).await?;
         for id in self.control.job_ids.clone() {
             if self.history.items.contains_key(&id) {
@@ -679,12 +689,24 @@ impl Manager {
         {
             self.control.promote_at = Some(now());
         }
+        let shrink = config.retention_per_account < self.control.config.retention_per_account;
         self.control.config = config;
         self.progress.set_dispatch_limit(self.concurrency());
         self.save(host).await?;
         self.finish_promotion(host).await?;
-        // 调小保留条数后立即生效。
-        self.prune(host).await
+        self.prune(host).await?;
+        if shrink {
+            // Trim already archived rows even when no full report needs evicting.
+            let mut counts = BTreeMap::new();
+            for brief in self.history.items.values() {
+                *counts.entry(brief.account()).or_insert(0usize) += 1;
+            }
+            let limit = self.control.config.retention_per_account as usize;
+            for (account, count) in counts {
+                crate::timeline::append(host, account, vec![], limit.saturating_sub(count)).await?;
+            }
+        }
+        Ok(())
     }
     pub async fn submit(
         &mut self,
@@ -1142,6 +1164,32 @@ impl Manager {
         self.progress.remove(removed);
         Ok(())
     }
+    pub async fn timeline(
+        &self,
+        host: &HostClient,
+        account: &str,
+    ) -> Result<Vec<Value>, PluginFault> {
+        let mut rows: Vec<_> = self
+            .history
+            .items
+            .values()
+            .filter(|b| b.account() == account)
+            .map(|b| b.row.clone())
+            .collect();
+        rows.extend(
+            self.jobs
+                .iter()
+                .filter(|(j, _)| j.account_id == account && !j.active())
+                .map(|(j, _)| history::summary(j)),
+        );
+        crate::timeline::read(
+            host,
+            account,
+            rows,
+            self.control.config.retention_per_account as usize,
+        )
+        .await
+    }
     async fn prune(&mut self, host: &HostClient) -> Result<(), PluginFault> {
         self.reserve_jobs(host, &[]).await
     }
@@ -1169,7 +1217,8 @@ impl Manager {
                 replay.insert(id);
             }
         }
-        let keep = self.control.config.retention_per_account.max(1) as usize;
+        let limit = self.control.config.retention_per_account.clamp(1, 100) as usize;
+        let keep = limit.min(3);
         let live: BTreeMap<_, _> = self.jobs.iter().map(|(j, _)| (&j.id, j)).collect();
         let mut order: Vec<_> = self
             .control
@@ -1182,7 +1231,7 @@ impl Manager {
                         &*j.account_id,
                         j.created_at,
                         serde_json::to_vec(j).unwrap().len(),
-                        j.active() || j.actions_pending(),
+                        !history::immutable(j),
                     ))
                 } else {
                     self.history
@@ -1198,9 +1247,13 @@ impl Manager {
         let mut candidates = Vec::new();
         let mut bytes = pending_bytes;
         for &(id, account, _, size, protected) in &order {
+            if protected {
+                bytes += size;
+                continue;
+            }
             let n = seen.entry(account).or_insert(0);
             *n += 1;
-            if !protected && !replay.contains(id) {
+            if !replay.contains(id) {
                 if *n > keep {
                     removed.insert(id.clone());
                     continue;
@@ -1232,6 +1285,26 @@ impl Manager {
             )));
         }
         if !removed.is_empty() {
+            // Write compact rows first. On interrupted deletion a retry merges by job ID.
+            // Explicit user deletion never passes through this path.
+            let mut batches: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+            for id in &removed {
+                if let Some(b) = self.history.items.get(id) {
+                    batches.entry(b.account()).or_default().push(b.row.clone());
+                } else if let Some(j) = live.get(id) {
+                    batches
+                        .entry(&j.account_id)
+                        .or_default()
+                        .push(history::summary(j));
+                } else {
+                    return Err(fault("找不到待归档的报告"));
+                }
+            }
+            for (account, rows) in batches {
+                let remaining = seen[account] - rows.len();
+                crate::timeline::append(host, account, rows, limit.saturating_sub(remaining))
+                    .await?;
+            }
             self.remove_jobs(host, &removed).await?;
         }
         Ok(())
@@ -2075,7 +2148,11 @@ impl Runner<'_> {
         // A pass visits each job once, so even zero-delay retries cannot
         // jump ahead of accounts that have not had their first chance.
         if self.remaining() > Duration::from_millis(600) {
+            let finished = self.jobs.iter().any(|(j, _)| history::immutable(j));
             self.archive(host).await?;
+            if finished && !self.has_due_jobs() && self.remaining() >= Duration::from_secs(10) {
+                self.prune(host).await?;
+            }
         }
         if !deferred && let Some(delay) = self.next_dispatch_delay() {
             return Ok(Some(delay));

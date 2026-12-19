@@ -51,6 +51,7 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
+      else if(input.path==='api/timeline')result={rows:f.timeline||[]}
       else if(input.path==='api/report')result=f.reports?.[new URLSearchParams(input.query).get('id')] ?? f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
       else if(input.path==='api/config'){const data=JSON.parse(input.body);b.config=data.config;b.configRevision++;result={config:data.config,revision:b.configRevision}}
@@ -857,12 +858,28 @@ try {
   await page.waitForFunction(()=>window.__fixture.bootstrap.config.probeMode==='audio')
   await page.screenshot({path:resolve(shots,'global-audio.png'),animations:'disabled'})
   await page.getByRole('button',{name:'判定与复测',exact:true}).click()
-  assert.equal(await page.getByRole('spinbutton').count(),0)
+  assert.equal(await page.getByRole('spinbutton').count(),1)
+  await page.getByRole('spinbutton',{name:/每账号保留检测记录数/}).waitFor()
   await page.getByRole('button',{name:'账户检测',exact:true}).click()
   await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
   await page.getByRole('button',{name:'检测所选（1）'}).click()
   await page.getByRole('dialog').getByText('gpt-6.3-astra',{exact:true}).waitFor()
   await page.getByRole('dialog').getByText(/音频快检只发一次请求/).waitFor()
+  await page.keyboard.press('Escape')
+  await page.evaluate(()=>{
+    const f=window.__fixture,base=f.bootstrap.jobs[0]
+    f.timeline=Array.from({length:99},(_,i)=>({...base,id:'old-'+i,createdAt:base.createdAt-i*600000-600000,finishedAt:base.createdAt-i*600000-599000,summaryOnly:true,protectionAction:'recovered',message:'摘要测试'}))
+  })
+  await page.locator('tbody tr').filter({hasText:'user@example.com'}).first().getByRole('button',{name:'报告',exact:true}).click()
+  const archived=page.getByRole('dialog',{name:'检测报告'})
+  await archived.getByText('展开全部 100 条').click()
+  const beforeSummary=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length)
+  await archived.locator('.tl-row').last().click()
+  await archived.getByText('摘要测试',{exact:true}).waitFor()
+  assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/report').length),beforeSummary)
+  await page.screenshot({path:resolve(shots,'timeline-100.png'),animations:'disabled'})
+  await archived.getByRole('button',{name:'返回当前报告'}).click()
+  await archived.getByText('检测结论',{exact:true}).waitFor()
   // A single saved mode applies to the queue. Reports use the job snapshot.
   await page.goto('http://plugin.test/')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()

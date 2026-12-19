@@ -83,6 +83,8 @@ def main():
                     assert after["config"][key] == {k: v for k, v in value.items() if v in new_models}
                 elif key == "cacheMinutes":
                     assert "cacheMinutes" not in after["config"]
+                elif key == "retentionPerAccount" and value == 10 and 'timeline' in current_state and not any(s['namespace']=='timeline' for s in manifests[0]['state']):
+                    assert after['config'][key] == 100, 'legacy history default should move to 100'
                 elif key == "retentionDays":
                     # 1.7.1 fixes history retention to the most recent three days.
                     assert value in (3,47) and after["config"][key] == 3, (value, after["config"][key])

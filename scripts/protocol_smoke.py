@@ -731,7 +731,7 @@ class Integration(unittest.TestCase):
 
     def test_defaults_and_saved_v13_config_survive_upgrade(self):
         fresh=self.host.request('api/bootstrap')['config']
-        self.assertEqual([fresh[k] for k in ['lowConfidencePercent','degradedPercent','confirmationRounds','lowConfidenceRetries','retryDelaySeconds','retentionDays','retentionPerAccount']],[20,90,1,1,10,3,10])
+        self.assertEqual([fresh[k] for k in ['lowConfidencePercent','degradedPercent','confirmationRounds','lowConfidenceRetries','retryDelaySeconds','retentionDays','retentionPerAccount']],[20,90,1,1,10,3,100])
         saved=self.config(lowConfidencePercent=60,degradedPercent=80,confirmationRounds=3,lowConfidenceRetries=2,retryDelaySeconds=30,timeoutSeconds=999)
         self.host.close();state=copy.deepcopy(self.host.state)
         for key in ['autoMoveGroup','targetGroupId']:state[('control','main')]['value']['config'].pop(key)
@@ -1396,6 +1396,45 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.host.request('api/delete',{'id':active}),{'ok':True,'deleted':1,'skipped':0})
         self.assertNotIn(('jobs',active),self.host.state)
         self.assertNotIn(active,self.host.request('api/bootstrap')['jobs'])
+    def seed_timeline(self,count):
+        self.config(probeMode='audio');key=self.submit();state=self.host.state
+        seed=state['jobs',key]['value'];seed.update(status='completed',verdict='no_match',createdAt=1,finishedAt=2)
+        control=state['control','main']['value'];control.pop('tieredHistory',None);control['config']['retentionPerAccount']=10
+        for i in range(2,count+1):
+            job=copy.deepcopy(seed);job.update(id=f'j-time-{i}',createdAt=i,finishedAt=i+1)
+            control['jobIds'].append(job['id']);state['jobs',job['id']]=dict(value=job,version=1,schema_version=1)
+        self.restart_lease()
+
+    def test_timeline_rolling_and_lazy_load(self):
+        self.seed_timeline(105);self.host.tick();self.restart_lease();h=self.host
+        self.assertEqual(h.request('api/bootstrap')['config']['retentionPerAccount'],100)
+        self.assertEqual(len(h.request('api/jobs')['jobs']),3)
+        self.assertFalse(any(ns=='timeline' for ns,_ in h.reads))
+        path='api/timeline?accountId=acct-test';rows=h.request(path)['rows']
+        self.assertEqual([r['createdAt'] for r in rows],list(range(105,5,-1)))
+        self.assertEqual(sum(bool(r.get('summaryOnly')) for r in rows),97)
+        self.assertEqual(h.request('api/timeline?accountId=other')['rows'],[])
+        h.request('api/report?id=j-time-6',ok=False);h.request('api/report?id=j-time-105')
+        self.fast_submit('newest');h.tick(2);rows=h.request(path)['rows']
+        self.assertEqual((len(rows),rows[-1]['createdAt']),(100,7))
+        h.request('api/delete',{'id':rows[0]['id']});self.assertEqual(len(h.request(path)['rows']),99)
+        self.config(retentionPerAccount=10);self.restart_lease();self.assertEqual(len(self.host.request(path)['rows']),10)
+        self.config(retentionPerAccount=100);self.assertEqual(len(self.host.request(path)['rows']),10)
+
+    def test_timeline_failed_write_and_interrupted_deletion(self):
+        self.seed_timeline(7);h=self.host;h.fail_put=lambda k,v:k[0]=='timeline'
+        with self.assertRaises(AssertionError):h.tick()
+        self.assertEqual(sum(ns=='jobs' for ns,_ in h.state),7)
+        self.restart_lease();h=self.host;original=h.callback
+        def fail(method,p,body):
+            if method=='host.state.delete' and p['namespace']=='jobs':raise SimulatedFault('interrupted')
+            return original(method,p,body)
+        h.callback=fail
+        with self.assertRaises(AssertionError):h.tick()
+        self.restart_lease();self.host.tick();rows=self.host.request('api/timeline?accountId=acct-test')['rows']
+        self.assertEqual([r['createdAt'] for r in rows],list(range(7,0,-1)))
+        self.assertEqual(sum(bool(r.get('summaryOnly')) for r in rows),4)
+
     def test_capacity_schedule_reserves_room_before_submission(self):
         self.config(probeMode='candy',triggerErrorCodes=[],maxConcurrency=16,timeoutSeconds=10)
         active=self.submit();state=self.host.state;control=state['control','main']['value']
@@ -1411,14 +1450,14 @@ class Integration(unittest.TestCase):
             control['jobIds'].append(key);state['jobs',key]=dict(value=j,version=1,schema_version=1)
         self.restart_lease();self.pool(247);self.candy_replies(*(['21']*247));self.host.tick(budget_ms=170000)
         state=self.host.state;ctrl=state['control','main']['value'];jobs=[v['value'] for (ns,_),v in state.items() if ns=='jobs']
-        self.assertIsNone(ctrl['scheduleError']);self.assertEqual(len(jobs),2000)
+        self.assertIsNone(ctrl['scheduleError']);self.assertEqual(len(jobs),9+325*3+247)
         self.assertEqual(set(ctrl['jobIds']),{j['id'] for j in jobs})
         self.assertEqual(len([j for j in jobs if j['source']=='schedule']),247)
         self.assertEqual(len(self.host.executions),247)
         self.assertIn(active,ctrl['jobIds']);self.assertTrue(all(f'j-cap-{i:04d}' in ctrl['jobIds'] for i in range(1,9)))
-        self.assertNotIn('j-cap-0009',ctrl['jobIds']);self.assertIn('j-cap-0085',ctrl['jobIds'])
+        self.assertNotIn('j-cap-0009',ctrl['jobIds']);self.assertIn('j-cap-1828',ctrl['jobIds'])
         self.assertEqual(len({j['accountId'] for j in jobs if j['source']!='schedule'}),334)
-        self.restart_lease();self.assertEqual(len(self.host.request('api/jobs')['jobs']),2000)
+        self.restart_lease();self.assertEqual(len(self.host.request('api/jobs')['jobs']),9+325*3+247)
 
     def test_capacity_byte_limit_and_replay(self):
         self.config(probeMode='candy',retentionPerAccount=100)

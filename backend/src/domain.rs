@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 /// 旧版按天保留的固定值，仅为兼容旧配置与导入文件而保留，不再参与清理。
 pub const HISTORY_RETENTION_DAYS: u32 = 3;
 /// 每个账户默认保留的最近检测记录数。
-pub const DEFAULT_RETENTION_PER_ACCOUNT: u32 = 10;
+pub const DEFAULT_RETENTION_PER_ACCOUNT: u32 = 100;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]

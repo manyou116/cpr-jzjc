@@ -11,6 +11,7 @@ mod management;
 mod manager;
 mod progress;
 mod protection;
+mod timeline;
 use gateway_plugin_sdk::{
     CallBudgets, Manifest, PluginFault, Stage,
     call::management::*,
@@ -65,6 +66,7 @@ fn registration() -> ManagementRegistration {
         ("GET", "api/jobs"),
         ("GET", "api/progress"),
         ("GET", "api/report"),
+        ("GET", "api/timeline"),
         ("POST", "api/config"),
         ("POST", "api/config/preview"),
         ("POST", "api/submit"),
@@ -173,6 +175,14 @@ async fn handle(
         ("GET", "api/jobs") => Ok(
             json!({"jobs":m.summaries(),"banks":m.bank_status(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"errorTrigger":m.trigger_status()}),
         ),
+        ("GET", "api/timeline") => {
+            let account = query("accountId");
+            if account.is_empty() || account.len() > 128 {
+                return Err(host::fault("账户ID无效"));
+            }
+            let rows = m.timeline(h, &account).await?;
+            Ok(json!({"rows":rows}))
+        }
         ("GET", "api/report") => {
             let id = query("id");
             if let Some(report) = m.progress.report(&id) {
