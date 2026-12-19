@@ -447,6 +447,20 @@ pub struct Account {
     pub plan_type: Option<String>,
     pub groups: Vec<Group>,
     pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_duty: Option<ScheduleDuty>,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ScheduleDuty {
+    OnDuty,
+    OffDuty,
+    QuotaReached,
+}
+impl ScheduleDuty {
+    pub fn blocked(self) -> bool {
+        matches!(self, Self::OffDuty | Self::QuotaReached)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Group {
@@ -454,6 +468,9 @@ pub struct Group {
     pub name: String,
 }
 impl Account {
+    pub fn schedule_blocked(&self) -> bool {
+        self.schedule_duty.is_some_and(ScheduleDuty::blocked)
+    }
     pub fn matches_scope(&self, plans: &[String], groups: &[String]) -> bool {
         let plan = self
             .plan_type
@@ -1148,6 +1165,7 @@ mod tests {
             plan_type: Some("pro".into()),
             groups: vec![],
             supported: true,
+            schedule_duty: None,
         };
         let mut f = Filter::default();
         assert!(account.matches(&f));

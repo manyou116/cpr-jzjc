@@ -1,4 +1,4 @@
-use crate::domain::{Account, Group, Identity, ProbeFailure, TriggerCode};
+use crate::domain::{Account, Group, Identity, ProbeFailure, ScheduleDuty, TriggerCode};
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -8,7 +8,7 @@ use gateway_plugin_sdk::{
     },
     client::{HostClient, HttpBody, HttpFrame, HttpRequest as DispatchRequest},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeSet};
 
@@ -151,6 +151,13 @@ pub async fn admin(
     }
     Ok(v["data"].clone())
 }
+
+fn schedule_duty(account: &Value) -> Option<ScheduleDuty> {
+    account
+        .get("scheduleDuty")
+        .and_then(|s| ScheduleDuty::deserialize(s).ok())
+}
+
 pub async fn account_page(
     host: &HostClient,
     page: usize,
@@ -198,6 +205,7 @@ pub async fn account_page(
                 })
                 .unwrap_or_default(),
             supported: a["provider"] == "openai",
+            schedule_duty: schedule_duty(a),
         });
     }
     let last = items.len() < 100
@@ -717,6 +725,7 @@ pub async fn execute(
             diagnostics,
         });
     }
+    let mut blocked = false;
     let (message, typed_permanent, failure) = match result {
         Ok(Err(e)) => {
             let permanent = matches!(
@@ -724,6 +733,25 @@ pub async fn execute(
                 ErrorCode::InvalidInput | ErrorCode::PermissionDenied
             ) || matches!(e.http_status, Some(400 | 401 | 403 | 404));
             let failure = probe_failure(&e);
+            // 排队期间可能已下班。只复核未发出的无可用账号错误，不能把真实拥塞当成排班。
+            if e.send_state == gateway_plugin_sdk::SendState::NotSent
+                && failure.as_ref().is_some_and(|f| {
+                    f.classification.as_deref() == Some("no_available_provider")
+                        || f.code.as_deref() == Some("no_available_provider")
+                })
+            {
+                let query = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("accountId", &job.account_id)
+                    .finish();
+                let uri = format!("/api/admin/accounts/quota?{query}");
+                let read = admin(host, "GET", &uri, None);
+                let timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                let until = parent_deadline.map_or(timeout, |d| d.min(timeout));
+                if let Ok(Ok(data)) = tokio::time::timeout_at(until, read).await {
+                    blocked = data["account"]["id"] == job.account_id
+                        && schedule_duty(&data["account"]).is_some_and(ScheduleDuty::blocked);
+                }
+            }
             (e.message, permanent, failure)
         }
         Ok(Ok(())) => ("模型回答为空或缺少有效正文".into(), false, None),
@@ -749,7 +777,9 @@ pub async fn execute(
         .iter()
         .any(|s| lower.contains(s));
     // Keep raw host faults, provider bodies and headers out of user-visible records.
-    let kind = if timed_out && host_limited {
+    let kind = if blocked {
+        "schedule_blocked"
+    } else if timed_out && host_limited {
         "host_budget_timeout"
     } else if timed_out {
         "request_timeout"

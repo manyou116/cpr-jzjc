@@ -719,6 +719,7 @@ impl Manager {
             .collect();
         let mut selected = vec![];
         let automatic = source == "recovery_auto";
+        let mut skipped = Vec::new();
         let input_source = source;
         for id in &ids {
             let trigger = triggers.and_then(|ts| ts.get(id));
@@ -781,6 +782,12 @@ impl Manager {
                 }
                 return Err(fault(format!("账户已不存在：{id}")));
             };
+            if a.schedule_blocked() {
+                if automatic {
+                    skipped.push(id.as_str());
+                }
+                continue;
+            }
             if automatic && (!a.supported || !a.enabled) {
                 continue;
             }
@@ -826,6 +833,11 @@ impl Manager {
                     trigger: trigger.map(|t| t.1.clone()),
                 }),
             ));
+        }
+        if !skipped.is_empty() {
+            self.protection
+                .skip_due(host, skipped, cfg.protection.interval_minutes, now())
+                .await?;
         }
         // Reserve only genuinely new jobs. Keep all ids already returned by an
         // idempotent replay, even if they are otherwise due for retention cleanup.
@@ -1860,6 +1872,7 @@ impl Manager {
                 .iter()
                 .filter(|a| {
                     a.enabled
+                        && !a.schedule_blocked()
                         && self.protection.active(&a.id).is_none()
                         && a.supported
                         && if s.scope == "ids" {
@@ -2372,6 +2385,7 @@ impl Manager {
             let Some(account) = account.filter(|a| {
                 a.enabled
                     && a.supported
+                    && !a.schedule_blocked()
                     && a.matches_scope(&config.trigger_plans, &config.trigger_groups)
             }) else {
                 continue;
@@ -2823,17 +2837,21 @@ impl Manager {
         let Some(outcome) = self.jobs[i].0.pending_outcome.clone() else {
             return Ok(false);
         };
-        if self.progress.is_cancelled(&self.jobs[i].0.id) {
-            self.jobs[i].0.attempts.push(Attempt {
+        let blocked = outcome.diagnostics.kind == "schedule_blocked";
+        if blocked || self.progress.is_cancelled(&self.jobs[i].0.id) {
+            let reason = if blocked {
+                "非当班或班次额度达限，已跳过本轮检测"
+            } else {
+                "管理员取消检测"
+            };
+            let j = &mut self.jobs[i].0;
+            j.attempts.push(Attempt {
                 request_id: outcome.request_id,
                 at: outcome.at,
-                error: Some("管理员取消检测".into()),
+                error: Some(reason.into()),
                 diagnostics: Some(outcome.diagnostics),
             });
-            self.jobs[i].0.pending_probe = false;
-            self.jobs[i]
-                .0
-                .finish("cancelled", "inconclusive", "管理员取消检测", now());
+            j.finish("cancelled", "inconclusive", reason, now());
             return self.save_probe_job(host, i).await.map(|()| false);
         }
         let j = &self.jobs[i].0;

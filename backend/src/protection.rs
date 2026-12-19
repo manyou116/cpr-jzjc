@@ -434,6 +434,30 @@ impl Protection {
         self.records.0[n] = Arc::new(page);
         Ok(changes)
     }
+    // 跳过到期的本轮复检，不计次数、不换代、不改变暂停期限。
+    pub async fn skip_due(
+        &mut self,
+        h: &HostClient,
+        ids: Vec<&str>,
+        minutes: u32,
+        at: u64,
+    ) -> Result<(), PluginFault> {
+        let next = at + u64::from(minutes) * 60_000;
+        let mut pages: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for id in ids {
+            if let Some(mut r) = self.active(id).filter(|r| r.next_check_at <= at).cloned() {
+                r.next_check_at = next.min(r.paused_until);
+                pages
+                    .entry(bucket(id))
+                    .or_default()
+                    .push((id.to_owned(), r));
+            }
+        }
+        for (n, updates) in pages {
+            self.commit(h, n, updates).await?;
+        }
+        Ok(())
+    }
     pub async fn release(
         &mut self,
         h: &HostClient,
@@ -508,6 +532,15 @@ impl Protection {
             };
             if j.identity.as_ref().is_some_and(|i| !old.same_identity(i)) {
                 return Ok("stale".into());
+            }
+            if j.attempts
+                .last()
+                .and_then(|a| a.diagnostics.as_ref())
+                .is_some_and(|d| d.kind == "schedule_blocked")
+            {
+                self.skip_due(h, vec![id], settings.interval_minutes, at)
+                    .await?;
+                return Ok("cancelled".into());
             }
             let mut record = old.clone();
             record.check(j, settings, at);

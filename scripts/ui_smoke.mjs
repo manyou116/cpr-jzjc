@@ -110,6 +110,40 @@ try {
   assert.match(await page.getByLabel('每页条数',{exact:true}).innerText(),/100 条\/页/)
   assert.equal(await page.locator('tbody .identity b').count(),fixture.accounts.length)
   assert.equal(await page.locator('.app-title, .app-mark').count(),0)
+  // Schedule is a display filter, not an account visibility or management restriction.
+  const shifts=page.getByRole('group',{name:'排班筛选'})
+  assert.equal(await shifts.count(),0)
+  await page.evaluate(()=>window.__fixture.accounts.forEach((a,i)=>a.scheduleDuty=[undefined,'onDuty','offDuty','quotaReached'][i%4]))
+  await page.getByRole('button',{name:'刷新账户',exact:true}).click()
+  await shifts.waitFor()
+  assert.equal(await page.locator('tbody .duty-badge').count(),43)
+  const shift=label=>shifts.getByRole('button',{name:label,exact:true}).click()
+  const checkDuty=async(label,n)=>{
+    await shift(`${label} ${n}`)
+    assert.deepEqual(await page.locator('tbody .duty-badge').allTextContents(),Array(n).fill(label))
+  }
+  await page.screenshot({path:resolve(shots,'duty.png'),animations:'disabled'})
+  await checkDuty('非当班',11)
+  const off=page.locator('tbody tr').first()
+  assert(await off.getByRole('button',{name:'检测',exact:true}).isDisabled())
+  await off.locator('label').first().click()
+  assert(await page.getByRole('button',{name:'检测所选（0）'}).isDisabled())
+  assert(await page.getByRole('button',{name:'移入指定分组（1）'}).isEnabled())
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('account-2@')
+  assert.equal(await page.locator('tbody .identity b').count(),1)
+  await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
+  await checkDuty('班次达限',10)
+  await checkDuty('无排班信息',11)
+  await checkDuty('当班',11)
+  await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
+  assert(await page.getByRole('button',{name:'检测所选（1）'}).isEnabled())
+  await shift('全部排班 43')
+  await page.setViewportSize({width:390,height:900})
+  assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
+  await page.screenshot({path:resolve(shots,'duty-mobile.png'),animations:'disabled'})
+  await page.setViewportSize({width:1440,height:1050})
+  await page.reload()
+  await page.getByText('未降智',{exact:true}).first().waitFor()
   const planBadges=page.locator('tbody .plan-pill')
   const originalPlans=await planBadges.allTextContents()
   const checkPlanColors=async()=>{
@@ -214,6 +248,44 @@ try {
     await page.getByRole('listbox').waitFor({state:'hidden'})
   }
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).fill('')
+  // Only the accounts view can retain a prior completed verdict while a new task is active.
+  const chooseStage=async label=>{
+    await page.getByLabel('检测进度筛选',{exact:true}).click()
+    await page.getByRole('option',{name:label,exact:true}).click()
+    await page.getByRole('listbox').waitFor({state:'hidden'})
+  }
+  await page.evaluate(()=>{
+    const f=window.__fixture,rows=f.bootstrap.jobs
+    f.beforeStage=structuredClone(rows)
+    for(const [i,status,verdict,cachedAt] of [[3,'completed','no_match',12345],[4,'completed','degraded'],[12,'failed','no_match']]){
+      const old=rows.find(j=>j.accountId===f.accounts[i].id)
+      rows.push({...old,id:'prior-'+i,status,verdict,cachedAt})
+    }
+    const healthy=rows.find(j=>j.accountId===f.accounts[12].id)
+    rows.unshift({...healthy,id:'repeat-12',status:'running',verdict:'degraded',finishedAt:null,prediction:null,probability:null,createdAt:Date.now(),message:'等待模型回答'})
+    rows.unshift({...rows.at(-4),id:'repeat-user',status:'queued',verdict:'',finishedAt:null,prediction:null,probability:null,createdAt:Date.now(),message:'等待检测'})
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await page.locator('tbody').getByText('上次未降智',{exact:true}).first().waitFor()
+  await accountMatches(2)
+  assert.equal(await page.locator('tbody').getByText('上次未降智',{exact:true}).count(),2)
+  assert.match(await page.locator('#ov-degraded-foot').innerText(),/未降智 2/)
+  await page.screenshot({path:resolve(shots,'active-results.png'),animations:'disabled'})
+  await chooseStage('排队中');await accountMatches(1);await testedRow.getByText('排队中',{exact:true}).waitFor()
+  await chooseResult('降智');await accountMatches(1);await page.locator('tbody').getByText('上次降智',{exact:true}).waitFor()
+  await chooseResult('未降智');await chooseStage('检测中');await accountMatches(1)
+  assert.equal(await page.locator('tbody .identity b').innerText(),'account-12@example.com')
+  await page.evaluate(()=>{
+    const f=window.__fixture
+    Object.assign(f.bootstrap.jobs.find(j=>j.id==='repeat-12'),{status:'completed',verdict:'degraded',finishedAt:Date.now()})
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await accountMatches(0);await chooseStage('全部进度');await accountMatches(1)
+  await page.evaluate(()=>{
+    const f=window.__fixture;f.bootstrap.jobs=f.beforeStage;delete f.beforeStage
+    f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  await accountMatches(2)
   await chooseResult('其他')
   await accountMatches(40)
   for(const i of [2,3,4,5,6,7,8,9,10,11]) {
@@ -916,6 +988,6 @@ try {
   await assertNoUsage()
   assert.deepEqual(errors,[])
   for(const path of ['api/submit','api/models','api/config','api/banks/check','api/banks/apply','api/banks/rollback','api/report','api/config/preview','api/retry-group'])assert(paths.includes(path),path)
-  console.log(JSON.stringify({ui:'passed',checks:['temporary protection settings, filtered accounts, recheck and batch release','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
+  console.log(JSON.stringify({ui:'passed',checks:['temporary protection settings, filtered accounts, recheck and batch release','settings section navigation and mobile table reflow','immediate dispatch and single-flight retry on unchanged progress','active accounts retain last valid result with independent stage filter','three result categories in accounts and history','latest result and unfinished stale verdict classification','combined result/search/subscription/status/group filters','result filtering resets pagination and preserves selection','queue shortcuts, clear filters and live category updates','history category search and selection','usage display and polling removed','unclipped checkboxes on desktop and mobile','colored account statuses','automatic next run independent from manual tasks','manual work preserves enabled automatic schedule','source labels after detection time in accounts and history','manual submit during automatic detection','source-scoped queue cancellation','log-triggered queue cancellation and source label','request-log trigger status tile','verdict shown once with compact time','report trigger source, degraded highlight and model expander','history select all and batch delete','active manual task remains locked behind newer automatic result','single save button','search','subscription filter','batch submit','independent request-log and schedule subscription and group multi-selects','legacy group import and clearing','configuration save','defaults and independent action options','JSON backup and import preview','backup and import inside RS sandbox','group action refresh and retry without probing','model catalog','bank update and rollback','report','mobile and dark mode','live progress within 2.5 seconds','stale receiving progress expires','retry reason and diagnostics refresh without clicks','automatic report completion','pause and resume on visibility change'],pageErrors:errors},null,2))
   }
 } finally {await browser.close()}

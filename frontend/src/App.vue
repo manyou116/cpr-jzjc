@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { Activity, CalendarClock, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
+import { Activity, BatteryLow, CalendarClock, CalendarMinus, Moon, Sun, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
@@ -27,7 +27,18 @@ const settingsSection = ref('request')
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
 const errorTrigger = ref<ErrorTrigger>()
 const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), pageSize = ref(100), selected = ref<string[]>([])
-const queueOnly = ref(false)
+const queueOnly = ref(false), stageFilter = ref('')
+const duties = {
+  onDuty: {label:'当班', icon:Sun, tone:'success'},
+  offDuty: {label:'非当班', icon:Moon, tone:'info'},
+  quotaReached: {label:'班次达限', icon:BatteryLow, tone:'warning'},
+  unknown: {label:'无排班信息', icon:CalendarMinus, tone:'neutral'},
+}
+const dutyFilter = ref<keyof typeof duties | ''>('')
+const dutyOf = (a: Account) => a.scheduleDuty ?? 'unknown'
+const onSchedule = (a: Account) => a.scheduleDuty !== 'offDuty' && a.scheduleDuty !== 'quotaReached'
+const showDuty = computed(() => accounts.value.some(a=>a.scheduleDuty) || !!dutyFilter.value)
+const stageOptions = [{value:'',label:'全部进度'},{value:'running',label:'检测中'},{value:'queued',label:'排队中'}]
 const resultOptions = [{value:'',label:'全部检测结果'},{value:'degraded',label:'降智'},{value:'no_match',label:'未降智'},{value:'other',label:'其他'}]
 const resultCategory = (job?: Job) => !job?.cachedAt && job?.status === 'completed' && ['degraded','no_match'].includes(job.verdict) ? job.verdict : 'other'
 const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), historySize = ref(20), historySelected = ref<string[]>([])
@@ -127,7 +138,22 @@ const byAccount = computed(() => {
   }
   return grouped
 })
-const jobOf = (a: Account) => byAccount.value.get(a.id)?.[0]
+// Do not promote an unfinished job's provisional verdict. Only account browsing
+// uses a previous conclusion; reports and history retain their own job state.
+const accountResults = computed(() => {
+  const results = new Map<string,Job>()
+  for(const [id,rows] of byAccount.value) {
+    const latest=rows[0]
+    const result=active(latest) ? rows.find(j=>resultCategory(j)!=='other') : latest
+    if(result) results.set(id,result)
+  }
+  return results
+})
+const accountCategory = (a: Account) => a.supported ? resultCategory(accountResults.value.get(a.id)) : 'other'
+const jobOf = (a: Account) => {
+  const rows=byAccount.value.get(a.id)
+  return stageFilter.value ? rows?.find(j=>j.status===stageFilter.value) : rows?.[0]
+}
 const reportRows = computed(() => {
   const r=report.value
   if(!r) return []
@@ -150,8 +176,9 @@ const activeSets=computed(()=>{
   return {all,locked}
 })
 const manualActive = (a:Account) => activeSets.value.locked.has(a.id)
-const canDetect = (a: Account) => !loading.value && a.enabled && a.supported && !manualActive(a)
-const filtered = computed(() => accounts.value.filter(a => {
+const canSelect = (a: Account) => !loading.value && a.enabled && a.supported && !manualActive(a)
+const canDetect = (a: Account) => canSelect(a) && onSchedule(a)
+const matching = computed(() => accounts.value.filter(a => {
   const j = jobOf(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
     && (!state.value || (state.value === 'disabled' ? !a.enabled : a.enabled && a.status === state.value))
@@ -159,8 +186,16 @@ const filtered = computed(() => accounts.value.filter(a => {
     && (!search.value.trim() || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search.value.trim().toLowerCase()))
     && (!pausedOnly.value || paused(a.id))
     && (!queueOnly.value || activeSets.value.all.has(a.id))
-    && (!resultFilter.value || (a.supported ? resultCategory(j) : 'other') === resultFilter.value)
+    && (!stageFilter.value || !!j)
+    && (!resultFilter.value || accountCategory(a) === resultFilter.value)
 }))
+// 排班计数受其他筛选条件影响，但不被当前排班标签自身限制。
+const dutyCounts = computed(() => {
+  const counts = {onDuty:0, offDuty:0, quotaReached:0, unknown:0}
+  for (const a of matching.value) counts[dutyOf(a)]++
+  return counts
+})
+const filtered = computed(() => dutyFilter.value ? matching.value.filter(a=>dutyOf(a)===dutyFilter.value) : matching.value)
 const accountSort = ref<TableSort>()
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 const statusOrder = ['normal', 'rate_limited', 'quota_exhausted', 'quota_paused', 'error']
@@ -187,8 +222,10 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
-const pageCandidates = computed(() => visible.value.filter(canDetect))
-const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id) && canDetect(a)))
+const pageCandidates = computed(() => visible.value.filter(canSelect))
+const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id) && canSelect(a)))
+const probeIds = computed(() => chosen.value.filter(onSchedule).map(a=>a.id))
+const recheckIds = computed(() => probeIds.value.filter(paused))
 const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selectedIds.value.has(a.id)))
 const dispatchLimit = ref<number>()
 const retriesFor = (c?: Config) => c?.fastMode ? Math.min(1,c.failureRetries) : c?.failureRetries ?? 4
@@ -220,11 +257,11 @@ const triggeredJobs = computed(() => jobs.value.filter(j => j.source === 'error_
 const recoveryJobs = computed(() => jobs.value.filter(j=>j.source==='recovery' && active(j)).length)
 const runningJobs = computed(() => jobs.value.filter(j => j.status === 'running').length)
 const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value], ['恢复复检', recoveryJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
-const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported).length)
+const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported && onSchedule(a)).length)
 const disabledCount = computed(() => accounts.value.filter(a => !a.enabled).length)
-const degradedCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'degraded').length)
-const noMatchCount = computed(() => accounts.value.filter(a => a.supported && resultCategory(jobOf(a)) === 'no_match').length)
-const untestedCount = computed(() => accounts.value.filter(a => a.supported && !jobOf(a)).length)
+const degradedCount = computed(() => accounts.value.filter(a => accountCategory(a) === 'degraded').length)
+const noMatchCount = computed(() => accounts.value.filter(a => accountCategory(a) === 'no_match').length)
+const untestedCount = computed(() => accounts.value.filter(a => a.supported && !byAccount.value.has(a.id)).length)
 const listMode = computed(() => pausedOnly.value ? 'paused' : queueOnly.value ? 'queue' : resultFilter.value === 'degraded' ? 'degraded' : resultFilter.value ? '' : 'all')
 const autoPeriod = computed(() => {
   const s = config.value?.schedule
@@ -282,7 +319,7 @@ const selectedHistory = computed(() => jobs.value.filter(j => selectedHistoryIds
 const allHistory = computed(() => historyCandidates.value.length > 0 && historyCandidates.value.every(j => selectedHistoryIds.value.has(j.id)))
 const visibleHistory = computed(() => history.value.slice((historyPage.value-1)*historySize.value,historyPage.value*historySize.value))
 const currentRound = computed(() => report.value?.rounds[roundIndex.value])
-watch([search,plan,state,group,resultFilter,queueOnly,pausedOnly,pageSize,accountSort], () => { page.value=1 })
+watch([search,plan,state,group,resultFilter,dutyFilter,stageFilter,queueOnly,pausedOnly,pageSize,accountSort], () => { page.value=1 })
 watch([historySearch,historyVerdict,historySize], () => { historyPage.value=1 })
 watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.length/pageSize.value))) })
 watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
@@ -487,16 +524,15 @@ async function submit() {
     const signature=JSON.stringify([onlyRecovery.value,...[...confirmIds.value].sort()])
     let id=requestIds.get(signature)
     if (!id) { id=createRequestId(); requestIds.set(signature,id) }
-    if(onlyRecovery.value) await api.recheck(confirmIds.value,id)
-    else await api.submit(confirmIds.value,id)
+    const {submitted: jobs} = await (onlyRecovery.value ? api.recheck : api.submit)(confirmIds.value,id)
+    const skipped=confirmIds.value.length-jobs.length
     requestIds.delete(signature)
-    dispatchAfter=0
-    void dispatchQueue()
+    if(jobs.length) { dispatchAfter=0; void dispatchQueue() }
     confirmOpen.value=false
     const submitted=new Set(confirmIds.value)
     selected.value=selected.value.filter(id => !submitted.has(id))
     await refreshJobs()
-    notice.value='检测任务已保存，已请求立即执行。'
+    notice.value=skipped ? `已提交 ${jobs.length} 个，跳过 ${skipped} 个（非当班、班次额度达限或任务冲突）。` : '检测任务已保存，已请求立即执行。'
   })
 }
 async function save(c:Config) {
@@ -605,22 +641,22 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
 
     <template v-if="tab==='accounts'">
       <section class="overview" :class="{ 'with-protection': showProtection }" aria-label="账户概览">
-        <button type="button" class="ov-tile ov-filter tone-primary" :class="{ active: listMode==='all' }" :aria-pressed="listMode==='all'" :aria-label="`全部账户 ${accounts.length}`" aria-describedby="ov-all-foot" @click="resultFilter='';queueOnly=false;pausedOnly=false">
+        <button type="button" class="ov-tile ov-filter tone-primary" :class="{ active: listMode==='all' }" :aria-pressed="listMode==='all'" :aria-label="`全部账户 ${accounts.length}`" aria-describedby="ov-all-foot" @click="dutyFilter='';stageFilter='';resultFilter='';queueOnly=false;pausedOnly=false">
           <span class="ov-head"><span class="ov-icon"><Users :size="15" /></span><span class="ov-label">全部账户</span></span>
           <span class="ov-value tabular">{{ accounts.length }}</span>
           <span id="ov-all-foot" class="ov-foot">可检测 {{ detectable }} · 已停用 {{ disabledCount }}</span>
         </button>
-        <button type="button" class="ov-tile ov-filter" :class="[{ active: listMode==='queue' }, activeJobs ? 'tone-primary' : '']" :aria-pressed="listMode==='queue'" :aria-label="`检测队列 ${activeJobs}`" aria-describedby="ov-queue-foot" @click="resultFilter='';queueOnly=true;pausedOnly=false">
+        <button type="button" class="ov-tile ov-filter" :class="[{ active: listMode==='queue' }, activeJobs ? 'tone-primary' : '']" :aria-pressed="listMode==='queue'" :aria-label="`检测队列 ${activeJobs}`" aria-describedby="ov-queue-foot" @click="stageFilter='';resultFilter='';queueOnly=true;pausedOnly=false">
           <span class="ov-head"><span class="ov-icon"><Activity :size="15" /></span><span class="ov-label">检测队列</span></span>
           <span class="ov-value tabular">{{ activeJobs }}</span>
           <span id="ov-queue-foot" class="ov-foot">{{ activeJobs ? `进行中 ${runningJobs} · 排队 ${activeJobs - runningJobs}` : '当前空闲' }}</span>
         </button>
-        <button type="button" class="ov-tile ov-filter" :class="[{ active: listMode==='degraded' }, degradedCount ? 'tone-danger' : '']" :aria-pressed="listMode==='degraded'" :aria-label="`确认降智 ${degradedCount}`" aria-describedby="ov-degraded-foot" @click="resultFilter='degraded';queueOnly=false;pausedOnly=false">
+        <button type="button" class="ov-tile ov-filter" :class="[{ active: listMode==='degraded' }, degradedCount ? 'tone-danger' : '']" :aria-pressed="listMode==='degraded'" title="排队和检测中的账户按上次有效检测结论统计" :aria-label="`确认降智 ${degradedCount}`" aria-describedby="ov-degraded-foot" @click="stageFilter='';resultFilter='degraded';queueOnly=false;pausedOnly=false">
           <span class="ov-head"><span class="ov-icon"><ShieldAlert :size="15" /></span><span class="ov-label">确认降智</span></span>
           <span class="ov-value tabular">{{ degradedCount }}</span>
           <span id="ov-degraded-foot" class="ov-foot">未降智 {{ noMatchCount }} · 未检测 {{ untestedCount }}</span>
         </button>
-        <button v-if="showProtection" type="button" class="ov-tile ov-filter tone-warning" :class="{active: pausedOnly}" :aria-pressed="pausedOnly" :aria-label="`暂停调度 ${pausedCount}`" @click="resultFilter='';queueOnly=false;pausedOnly=!pausedOnly">
+        <button v-if="showProtection" type="button" class="ov-tile ov-filter tone-warning" :class="{active: pausedOnly}" :aria-pressed="pausedOnly" :aria-label="`暂停调度 ${pausedCount}`" @click="stageFilter='';resultFilter='';queueOnly=false;pausedOnly=!pausedOnly">
           <span class="ov-head"><span class="ov-icon"><ShieldAlert :size="15" /></span><span class="ov-label">暂停调度</span></span>
           <span class="ov-value tabular">{{ pausedCount }}</span>
           <span class="ov-foot">恢复复检 {{ recoveryJobs }} · {{ config?.protection?.autoCheck && config?.protection?.enabled ? '自动复检' : '仅手动' }}</span>
@@ -663,8 +699,15 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </div>
           <div class="list-actions">
             <ZButton :disabled="busy" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
-            <ZButton type="primary" :disabled="busy || !chosen.length" @click="openSubmit(chosen.map(a=>a.id))"><template #icon><Play :size="15" /></template>检测所选（{{ chosen.length }}）</ZButton>
+            <ZButton type="primary" :disabled="busy || !probeIds.length" @click="openSubmit(probeIds)"><template #icon><Play :size="15" /></template>检测所选（{{ probeIds.length }}）</ZButton>
           </div>
+        </div>
+        <div v-if="showDuty" class="duty-filters tabular" role="group" aria-label="排班筛选">
+          <button type="button" :aria-pressed="!dutyFilter" @click="dutyFilter=''">全部排班 <b>{{ matching.length }}</b></button>
+          <button v-for="(d,key) in duties" :key="key" type="button" :aria-pressed="dutyFilter===key" @click="dutyFilter=dutyFilter===key?'':key">
+            <component :is="d.icon" :size="14" aria-hidden="true" />{{ d.label }} <b>{{ dutyCounts[key] }}</b>
+          </button>
+          <span>排班以最近一次刷新账户为准</span>
         </div>
         <div v-if="config?.fastMode" class="fast-stats tabular" aria-label="极速调度状态">
           <span class="fast-title"><Zap :size="14"/>极速调度</span>
@@ -687,25 +730,34 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         </div>
         <div class="selection-bar">
           <ZCheckbox :model-value="allPage" :disabled="!pageCandidates.length || busy" label="选择当前页" @change="selectPage" />
-          <span class="selection-count">已选 <b>{{ chosen.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个</span>
+          <ZSelect v-model="stageFilter" class="list-filter" style="width:118px" :options="stageOptions" aria-label="检测进度筛选" />
+          <span class="selection-count">已选 <b>{{ chosen.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个<span v-if="chosen.length>probeIds.length"> · 排班跳过 {{ chosen.length-probeIds.length }} 个</span></span>
           <ZButton v-if="selected.length" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
           <ZButton v-if="chosen.length" size="small" :disabled="busy" @click="openMove">移入指定分组（{{ chosen.length }}）</ZButton>
-          <ZButton v-if="chosenPaused.length" size="small" :disabled="busy" @click="openSubmit(chosenPaused,true)">立即复检（{{ chosenPaused.length }}）</ZButton>
+          <ZButton v-if="recheckIds.length" size="small" :disabled="busy" @click="openSubmit(recheckIds,true)">立即复检（{{ recheckIds.length }}）</ZButton>
           <ZButton v-if="chosenPaused.length" size="small" :disabled="busy" @click="confirmRelease(chosenPaused)">解除暂停（{{ chosenPaused.length }}）</ZButton>
-          <ZButton v-if="resultFilter || queueOnly || pausedOnly" size="small" variant="text" @click="resultFilter='';queueOnly=false;pausedOnly=false">清除结果筛选</ZButton>
+          <ZButton v-if="resultFilter || stageFilter || queueOnly || pausedOnly" size="small" variant="text" @click="stageFilter='';resultFilter='';queueOnly=false;pausedOnly=false">清除结果筛选</ZButton>
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
         <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
-          <template #select="{row}"><ZCheckbox :model-value="selectedIds.has(row.id)" :disabled="!canDetect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
+          <template #select="{row}"><ZCheckbox :model-value="selectedIds.has(row.id)" :disabled="!canSelect(row) || busy" :aria-label="`选择 ${row.email || row.name}`" @change="checked=>selectOne(row.id,checked)" /></template>
           <template #identity="{row}"><div class="identity"><span class="avatar" aria-hidden="true">{{ (row.email || row.name || '?').slice(0,1).toUpperCase() }}</span><div><b :title="row.email || row.name">{{ row.email || row.name }}</b><small :title="row.id">{{ row.name }} · {{ row.provider }}</small></div></div></template>
           <template #plan="{row}"><span class="pill plan-pill" :style="planStyle(row.planType)" :title="row.planType || undefined">{{ row.planType || '未知' }}</span></template>
           <template #groups="{row}"><div class="tag-list"><span v-for="g in row.groups" :key="g.id" class="pill group-pill">{{ g.name }}</span><span v-if="!row.groups.length" class="cell-empty">未分组</span></div></template>
-          <template #status="{row}"><span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span></template>
+          <template #status="{row}">
+            <div class="cell-stack account-state">
+              <span class="pill dot account-status" :class="`tone-${accountTone(row)}`">{{ status(row) }}</span>
+              <span v-if="showDuty" class="pill sm duty-badge" :class="`tone-${duties[dutyOf(row)].tone}`">
+                <component :is="duties[dutyOf(row)].icon" :size="12" aria-hidden="true" />{{ duties[dutyOf(row)].label }}
+              </span>
+            </div>
+          </template>
           <template #result="{row}">
             <span v-if="!row.supported" class="cell-empty">暂不支持此提供方</span>
             <div v-else-if="jobOf(row)" class="cell-stack">
               <div class="cell-line">
                 <span class="pill dot" :class="[`tone-${verdictTone(shownVerdict(jobOf(row)!))}`, { pulse: active(jobOf(row)) }]">{{ verdict(shownVerdict(jobOf(row)!)) }}</span>
+                <span v-if="active(jobOf(row)) && accountCategory(row)!=='other'" class="pill sm" :class="`tone-${verdictTone(accountCategory(row))}`" :title="`上次有效检测：${date(accountResults.get(row.id)?.finishedAt)}，本次尚未完成`">上次{{ accountCategory(row)==='degraded' ? '降智' : '未降智' }}</span>
                 <span v-if="jobOf(row)!.cachedAt" class="pill sm tone-info" :title="`原检测时间：${date(jobOf(row)!.cachedAt)}`">旧版记录</span>
                 <span v-else-if="jobOf(row)!.probeMode==='candy'" class="cand-inline tabular">{{ candyLabel(jobOf(row)!) }}</span>
                 <span v-else-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
@@ -831,6 +883,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       <div v-if="detailLease" class="dlg">
         <div class="dlg-lead">{{ detailAccount?.email || detailAccount?.name || detailId }} · {{ protectionLabel(detailLease,filterTime) }}</div>
         <dl class="dlg-facts">
+          <div v-if="showDuty && detailAccount"><dt>当前排班</dt><dd>{{ duties[dutyOf(detailAccount)].label }}</dd></div>
           <div><dt>暂停原因</dt><dd>确认降智 · {{ sourceLabel(detailLease.source) }}</dd></div>
           <div><dt>首次暂停</dt><dd>{{ date(detailLease.firstPausedAt) }}</dd></div>
           <div><dt>暂停到期</dt><dd>{{ date(detailLease.pausedUntil) }}</dd></div>

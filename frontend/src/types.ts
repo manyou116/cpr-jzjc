@@ -23,7 +23,8 @@ export interface Config {
   autoCheckUpdates: boolean; updateIntervalHours: number; mirrorPrefix: string; maxConcurrency: number; challengesPerRound: number;
 }
 export interface Group { id: string; name: string }
-export interface Account { id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
+export type ScheduleDuty = 'onDuty' | 'offDuty' | 'quotaReached'
+export interface Account { scheduleDuty?: ScheduleDuty; id: string; name: string; email: string | null; provider: string; enabled: boolean; status: string; planType: string | null; groups: { id: string; name: string }[]; supported: boolean }
 export interface Model { id: string; label: string; family: string }
 export interface Bank { hash: string; commit: string; builtAt: string; models: Model[]; calibrated?: boolean }
 export interface Banks { active: Bank; previous: Bank | null; builtin: Bank; engineCommit: string; update: { checkedAt: number | null; lastAttemptAt: number | null; error: string | null; available: Bank | null; added: string[]; removed: string[] } }
