@@ -97,6 +97,7 @@ pub enum ProbeMode {
     #[default]
     Fingerprint,
     Candy,
+    Audio,
 }
 
 /// How a scored round is judged degraded.
@@ -326,7 +327,9 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        if (self.probe_mode == ProbeMode::Fingerprint
+        let fingerprint = self.probe_mode == ProbeMode::Fingerprint
+            || self.protection.recovery_mode == Some(ProbeMode::Fingerprint);
+        if (fingerprint
             && self.degrade_rule == DegradeRule::DegradedModel
             && self.degraded_models.is_empty())
             || self.degraded_models.len() > 128
@@ -345,14 +348,10 @@ impl Config {
         validate_scope("日志触发", &self.trigger_plans, &self.trigger_groups)?;
         let mut referenced = self.degraded_models.clone();
         referenced.extend(self.aliases.values().cloned());
-        if self.probe_mode == ProbeMode::Fingerprint
-            && let Some(missing) = referenced.iter().find(|m| !model_ids.contains(m))
-        {
+        if fingerprint && let Some(missing) = referenced.iter().find(|m| !model_ids.contains(m)) {
             return Err(format!("当前指纹库不存在模型：{missing}"));
         }
-        if self.probe_mode == ProbeMode::Fingerprint
-            && self.degrade_rule == DegradeRule::TargetMismatch
-        {
+        if fingerprint && self.degrade_rule == DegradeRule::TargetMismatch {
             let target = self.canonical(&self.request_model);
             if !model_ids.iter().any(|m| m == target) {
                 return Err(format!(
@@ -632,6 +631,8 @@ pub struct ProbeOutcome {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProtectionWindow {
+    #[serde(default)]
+    pub require_recovery: bool,
     pub first_paused_at: u64,
     pub paused_until: u64,
     pub next_check_at: Option<u64>,
@@ -639,6 +640,9 @@ pub struct ProtectionWindow {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Job {
+    // Older and standalone A1 probes are capability-only, never apply global actions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global_audio: bool,
     pub id: String,
     pub account_id: String,
     pub account_name: String,
@@ -772,7 +776,13 @@ impl Job {
     pub fn is_candy(&self) -> bool {
         self.config.probe_mode == ProbeMode::Candy
     }
+    pub fn is_audio(&self) -> bool {
+        self.config.probe_mode == ProbeMode::Audio
+    }
     pub fn can_disable(&self) -> bool {
+        if self.is_audio() {
+            return self.global_audio && self.config.auto_disable && self.verdict == "degraded";
+        }
         self.verdict == "degraded"
             || (!self.is_candy()
                 && !self.config.fast_mode

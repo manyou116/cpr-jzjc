@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { Activity, BatteryLow, CalendarClock, CalendarMinus, Moon, Sun, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
+import { Activity, AudioLines, BatteryLow, CalendarClock, CalendarMinus, Moon, Sun, ChevronRight, CircleAlert, CircleCheck, History, ListChecks, Play, RefreshCw, RotateCcw, ScrollText, Search, Settings2, ShieldAlert, Square, TriangleAlert, Users, X, Zap } from '@lucide/vue'
 import { ZButton } from '@codex-proxy/ui/button'
 import { ZInput } from '@codex-proxy/ui/input'
 import { ZSelect } from '@codex-proxy/ui/select'
@@ -44,6 +44,19 @@ const resultCategory = (job?: Job) => !job?.cachedAt && job?.status === 'complet
 const historySearch = ref(''), historyVerdict = ref(''), historyPage = ref(1), historySize = ref(20), historySelected = ref<string[]>([])
 const report = ref<Report>(), reportOpen = ref(false), roundIndex = ref(0), showAllModels = ref(false)
 const confirmIds = ref<string[]>([]), confirmOpen = ref(false)
+const audioCheck = ref(false), audioBatch = ref<string[]>([]), audioSkipped = ref(0)
+const audioStats = computed(() => {
+  const stats = {pending:0, accepted:0, degraded:0, unknown:0}
+  for(const id of audioBatch.value) {
+    const j = jobById.value.get(id)
+    if(!j) stats.unknown++
+    else if(active(j)) stats.pending++
+    else if(j.verdict==='audio_accepted') stats.accepted++
+    else if(j.verdict==='degraded') stats.degraded++
+    else stats.unknown++
+  }
+  return stats
+})
 const deleteIds = ref<string[]>([]), deleteOpen = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined, clockTimer: ReturnType<typeof setInterval> | undefined, polling = false, disposed = false, failures = 0, progressRevision: string | undefined
 const clock = ref(Date.now())
@@ -60,12 +73,24 @@ const jobById=computed(()=>new Map(jobs.value.map(j=>[j.id,j])))
 const expiresAt=ref(Infinity), activeLeases=shallowRef(new Set<string>())
 function indexLeases(){
   const now=filterTime.value, ids=new Set<string>(); let next=Infinity
-  for(const [id,row] of leases.value)if(isPaused(row,now)){ids.add(id); next=Math.min(next,row.pausedUntil)}
+  for(const [id,row] of leases.value)if(isPaused(row,now)){ids.add(id); if(!row.requireRecovery) next=Math.min(next,row.pausedUntil)}
   activeLeases.value=ids; expiresAt.value=next
 }
 watch(filterTime,t=>{if(t>=expiresAt.value)indexLeases()})
 const paused = (id:string) => activeLeases.value.has(id)
 const pausedCount = computed(() => accounts.value.filter(a => paused(a.id)).length)
+const overdueCount = computed(() => {
+  let count=0
+  for (const id of activeLeases.value) {
+    const row=leases.value.get(id)
+    if(row?.requireRecovery && row.maxPausedUntil<=filterTime.value) count++
+  }
+  return count
+})
+const capacity = computed(() => {
+  const pool=accounts.value.filter(a=>a.enabled && a.supported && a.status==='normal' && onSchedule(a))
+  return {total:pool.length, remaining:pool.filter(a=>!paused(a.id)).length}
+})
 const showProtection = computed(() => config.value?.protection?.enabled || leases.value.size>0)
 const chosenPaused = computed(() => chosen.value.filter(a=>paused(a.id)).map(a=>a.id))
 const detailId = ref(''), detailOpen = ref(false), releaseOpen = ref(false), onlyRecovery = ref(false)
@@ -86,7 +111,7 @@ const detailNext = computed(() => {
   if (!lease || !paused(lease.accountId)) return '—'
   if (!detailAccount.value?.enabled) return '系统已停用'
   if (!p?.enabled || !p.autoCheck) return '自动复检已关闭'
-  if (lease.nextCheckAt >= lease.pausedUntil) return '到期前无计划'
+  if (!lease.requireRecovery && lease.nextCheckAt >= lease.pausedUntil) return '到期前无计划'
   return lease.nextCheckAt <= filterTime.value ? '已到期，等待后台处理' : date(lease.nextCheckAt)
 })
 let loadingLeases = 0, pendingLeaseFetch = false, appliedRevision: number | undefined
@@ -140,11 +165,12 @@ const byAccount = computed(() => {
 })
 // Do not promote an unfinished job's provisional verdict. Only account browsing
 // uses a previous conclusion; reports and history retain their own job state.
+const keepLast = (j:Job) => active(j) || (j.probeMode==='audio' && !['no_match','degraded'].includes(j.verdict))
 const accountResults = computed(() => {
   const results = new Map<string,Job>()
   for(const [id,rows] of byAccount.value) {
     const latest=rows[0]
-    const result=active(latest) ? rows.find(j=>resultCategory(j)!=='other') : latest
+    const result=keepLast(latest) ? rows.find(j=>resultCategory(j)!=='other') : latest
     if(result) results.set(id,result)
   }
   return results
@@ -225,6 +251,7 @@ const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSiz
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id) && canSelect(a)))
 const probeIds = computed(() => chosen.value.filter(onSchedule).map(a=>a.id))
+const audioIds = computed(() => probeIds.value.filter(id=>!paused(id) && !activeSets.value.all.has(id)))
 const recheckIds = computed(() => probeIds.value.filter(paused))
 const allPage = computed(() => pageCandidates.value.length > 0 && pageCandidates.value.every(a => selectedIds.value.has(a.id)))
 const dispatchLimit = ref<number>()
@@ -307,7 +334,7 @@ const triggerTone = computed<Tone>(() => !errorTrigger.value?.enabled ? 'neutral
 
 const isActive = (s: string) => ['queued','running'].includes(s)
 const shownVerdict = (j: Job | Report) => j.cachedAt ? 'not_measured' : isActive(j.status) || j.status !== 'completed' ? j.status : j.verdict
-const verdictTone = (v: string): Tone => ({ degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,Tone>)[v] || 'neutral'
+const verdictTone = (v: string): Tone => ({ audio_accepted:'success', degraded:'danger', suspected:'warning', low_confidence:'warning', inconclusive:'neutral', no_match:'success', queued:'info', running:'primary', failed:'warning', interrupted:'warning', cancelled:'neutral' } as Record<string,Tone>)[v] || 'neutral'
 const sourceLabel = (source?: string, code?: TriggerCode | null) => source === 'recovery' ? '恢复复检' : source === 'schedule' ? '定时' : source === 'error_code' ? `日志触发${code ? ` ${code}` : ''}` : '手动'
 const degradedModels = computed(() => new Set(config.value?.degradedModels ?? []))
 
@@ -374,7 +401,7 @@ function progressText(j: Job | Report) {
 }
 /** Secondary line under a verdict: live progress, failures and follow-up
     actions. Parts that only restate the verdict are dropped. */
-const verdictLabels = new Set(['degraded','suspected','low_confidence','inconclusive','no_match','queued','running','failed','interrupted','cancelled','completed'].flatMap(v => [verdict(v), `已${verdict(v)}`]))
+const verdictLabels = new Set(['audio_accepted','degraded','suspected','low_confidence','inconclusive','no_match','queued','running','failed','interrupted','cancelled','completed'].flatMap(v => [verdict(v), `已${verdict(v)}`]))
 function detailText(j: Job | Report) {
   const running = isActive(j.status)
   const message = running ? progressText(j) : (j.message || '').split('；').map(s => s.trim()).filter(s => s && !verdictLabels.has(s)).join('；')
@@ -397,6 +424,7 @@ function retryWait(ms: number) {
   return minutes ? `${minutes} 分钟${remainder ? ` ${remainder} 秒` : ''}` : `${seconds} 秒`
 }
 
+const audioReport = computed(() => report.value?.config.probeMode === 'audio')
 const candyReport = computed(() => report.value?.config.probeMode === 'candy')
 const candyLabel = (job: Job) => job.answer == null ? '糖果题快检' : `糖果题快检 · 回答 ${job.answer}`
 const reportTop = computed(() => {
@@ -420,6 +448,7 @@ const hiddenModels = computed(() => sortedResults.value.length - sortedResults.v
 const snapshot = computed(() => {
   const r = report.value, c = r?.config
   if (!r || !c) return []
+  if(audioReport.value) return [['检测方式','音频快检'],['请求模型',c.requestModel],['音频样本','A1 · 440 Hz · 0.5 秒 · WAV'],['失败后重试','0 次'],['自动处理',r.source==='recovery' ? '恢复复检' : r.globalAudio ? '按降智处理设置' : '关闭']] as [string,string][]
   const common = [
     ['检测方式', candyReport.value ? '糖果题快检' : '模型指纹检测'],
     ['请求模型', c.requestModel], ['推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
@@ -432,6 +461,10 @@ const snapshot = computed(() => {
     ['低置信度复测', `${c.lowConfidenceRetries} 次`], ['每轮挑战数', `${c.challengesPerRound ?? 1} 个`], ['判定规则', c.degradeRule === 'target_mismatch' ? '与目标模型不匹配' : '出现降级模型'], ['降智模型', c.degradedModels?.join('、') || '—'], ['检测器版本', r.bankCommit?.slice(0,12) || '—'], ['lm-detector 提交', r.engineCommit?.slice(0,12) || '—'],
   ] as [string, string | number][]
 })
+const recoveryMode = computed(()=>config.value?.protection?.recoveryMode ?? config.value?.probeMode)
+const recoveryLabel = computed(()=>recoveryMode.value==='audio' ? '音频快检' : recoveryMode.value==='candy' ? '糖果题快检' : '模型指纹检测')
+const recoveryCount = computed(()=>confirmIds.value.filter(paused).length)
+const allRecovery = computed(()=>onlyRecovery.value || (!!confirmIds.value.length && recoveryCount.value===confirmIds.value.length))
 const confirmAccounts = computed(() => confirmIds.value.map(id => accountById.value.get(id)).map(a => a ? a.email || a.name : ''))
 const keyName = computed(() => keys.value.find(k => k.id === config.value?.keyId)?.name || config.value?.keyId || '—')
 
@@ -518,20 +551,25 @@ async function loadAccounts(progressive=false) {
 }
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
 async function load() { loading.value=true; try { const [b]=await Promise.all([api.bootstrap(),loadAccounts(true)]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
-function openSubmit(ids:string[],recheck=false) { detailOpen.value=false; onlyRecovery.value=recheck; confirmIds.value=ids; confirmOpen.value=true }
+function openSubmit(ids:string[],recheck=false,audio=false) { audioCheck.value=audio; detailOpen.value=false; onlyRecovery.value=recheck; confirmIds.value=ids; confirmOpen.value=true }
 async function submit() {
   await action(async () => {
-    const signature=JSON.stringify([onlyRecovery.value,...[...confirmIds.value].sort()])
+    const signature=JSON.stringify([audioCheck.value,onlyRecovery.value,...[...confirmIds.value].sort()])
     let id=requestIds.get(signature)
     if (!id) { id=createRequestId(); requestIds.set(signature,id) }
-    const {submitted: jobs} = await (onlyRecovery.value ? api.recheck : api.submit)(confirmIds.value,id)
+    const {submitted: jobs} = await (audioCheck.value ? api.audio : onlyRecovery.value ? api.recheck : api.submit)(confirmIds.value,id)
     const skipped=confirmIds.value.length-jobs.length
+    if(audioCheck.value) { audioBatch.value=jobs; audioSkipped.value=skipped }
     requestIds.delete(signature)
     if(jobs.length) { dispatchAfter=0; void dispatchQueue() }
     confirmOpen.value=false
     const submitted=new Set(confirmIds.value)
     selected.value=selected.value.filter(id => !submitted.has(id))
     await refreshJobs()
+    if(audioCheck.value) {
+      notice.value=jobs.length ? '' : '本批全部跳过：账户已暂停、非当班、不可用或正在检测。'
+      return
+    }
     notice.value=skipped ? `已提交 ${jobs.length} 个，跳过 ${skipped} 个（非当班、班次额度达限或任务冲突）。` : '检测任务已保存，已请求立即执行。'
   })
 }
@@ -686,6 +724,8 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <span class="pill dot" :class="monitor?.ready && monitor.lastCall ? 'tone-success' : 'tone-warning'">{{ !monitor?.ready ? '名单未就绪' : !monitor.lastCall ? '尚未收到 OpenAI 调度回调' : '已收到 OpenAI 调度回调' }}</span>
         <span v-if="monitor?.lastCall">最近 {{ date(monitor.lastCall) }} · 本进程累计排除 {{ monitor.filtered }} 个候选</span>
         <span v-else>请在 CPR 高级设置中核对账号调度绑定范围</span>
+        <span v-if="overdueCount" class="text-warning" role="alert">{{ overdueCount }} 个账户已超过提醒时间，仍暂停调度</span>
+        <span v-if="pausedCount && capacity.remaining<=capacity.total*0.1" class="text-danger" role="alert">容量告警：排班允许且状态正常的账户中，未暂停 {{ capacity.remaining }} / {{ capacity.total }}，请检查复检情况</span>
         <span v-if="protectionError" class="text-danger">{{ protectionError }}</span>
       </div>
       <section class="panel list-panel">
@@ -733,10 +773,20 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <ZSelect v-model="stageFilter" class="list-filter" style="width:118px" :options="stageOptions" aria-label="检测进度筛选" />
           <span class="selection-count">已选 <b>{{ chosen.length }}</b> 个 · 匹配 <b>{{ filtered.length }}</b> 个<span v-if="chosen.length>probeIds.length"> · 排班跳过 {{ chosen.length-probeIds.length }} 个</span></span>
           <ZButton v-if="selected.length" size="small" variant="text" @click="selected=[]">清空选择</ZButton>
+          <ZButton v-if="config?.probeMode!=='audio'" size="small" :disabled="busy || !audioIds.length || audioIds.length>10" @click="openSubmit(audioIds,false,true)"><template #icon><AudioLines :size="14" /></template>音频快检（{{ audioIds.length }}）</ZButton>
+          <span v-if="config?.probeMode!=='audio' && audioIds.length>10" class="text-warning">音频快检每批最多 10 个，请分批选择</span>
           <ZButton v-if="chosen.length" size="small" :disabled="busy" @click="openMove">移入指定分组（{{ chosen.length }}）</ZButton>
           <ZButton v-if="recheckIds.length" size="small" :disabled="busy" @click="openSubmit(recheckIds,true)">立即复检（{{ recheckIds.length }}）</ZButton>
           <ZButton v-if="chosenPaused.length" size="small" :disabled="busy" @click="confirmRelease(chosenPaused)">解除暂停（{{ chosenPaused.length }}）</ZButton>
           <ZButton v-if="resultFilter || stageFilter || queueOnly || pausedOnly" size="small" variant="text" @click="stageFilter='';resultFilter='';queueOnly=false;pausedOnly=false">清除结果筛选</ZButton>
+        </div>
+        <div v-if="audioBatch.length" class="queue-bar tabular" role="status" aria-label="音频快检统计" style="margin:0 0 10px">
+          <b>音频快检 · {{ audioBatch.length }} 个</b>
+          <span v-if="audioStats.pending">待完成 {{ audioStats.pending }}</span>
+          <span>音频已接受 {{ audioStats.accepted }}</span>
+          <span :class="{'text-danger':audioStats.degraded}">确认降智 {{ audioStats.degraded }}</span>
+          <span>无法判断 {{ audioStats.unknown }} · 跳过 {{ audioSkipped }}</span>
+          <ZButton class="selection-tail" size="small" variant="text" @click="audioBatch=[]">收起统计</ZButton>
         </div>
         <ZSelect v-model="mobileSort" class="mobile-sort" :options="mobileSortOptions" aria-label="账户排序" />
         <ZTable class="account-table" :sort="accountSort" @sort-change="accountSort=$event" :columns="columns" :data="visible" :row-key="a=>a.id" :loading="loading" empty-text="没有匹配的账户">
@@ -757,8 +807,9 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <div v-else-if="jobOf(row)" class="cell-stack">
               <div class="cell-line">
                 <span class="pill dot" :class="[`tone-${verdictTone(shownVerdict(jobOf(row)!))}`, { pulse: active(jobOf(row)) }]">{{ verdict(shownVerdict(jobOf(row)!)) }}</span>
-                <span v-if="active(jobOf(row)) && accountCategory(row)!=='other'" class="pill sm" :class="`tone-${verdictTone(accountCategory(row))}`" :title="`上次有效检测：${date(accountResults.get(row.id)?.finishedAt)}，本次尚未完成`">上次{{ accountCategory(row)==='degraded' ? '降智' : '未降智' }}</span>
+                <span v-if="keepLast(jobOf(row)!) && accountCategory(row)!=='other'" class="pill sm" :class="`tone-${verdictTone(accountCategory(row))}`" :title="`上次有效检测：${date(accountResults.get(row.id)?.finishedAt)}`">上次{{ accountCategory(row)==='degraded' ? '降智' : '未降智' }}</span>
                 <span v-if="jobOf(row)!.cachedAt" class="pill sm tone-info" :title="`原检测时间：${date(jobOf(row)!.cachedAt)}`">旧版记录</span>
+                <span v-else-if="jobOf(row)!.probeMode==='audio'" class="cand-inline"><AudioLines :size="14" />音频快检</span>
                 <span v-else-if="jobOf(row)!.probeMode==='candy'" class="cand-inline tabular">{{ candyLabel(jobOf(row)!) }}</span>
                 <span v-else-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
@@ -844,6 +895,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </template>
           <template #model="{row}">
             <span v-if="row.cachedAt" class="pill sm tone-info" :title="date(row.cachedAt)">旧版记录</span>
+            <span v-else-if="row.probeMode==='audio'" class="cand-inline"><AudioLines :size="14" />音频快检</span>
             <span v-else-if="row.probeMode==='candy'" class="tabular">{{ candyLabel(row) }}</span>
             <div v-else-if="row.prediction" class="cand" :class="{ 'is-degraded': degradedModels.has(row.prediction) }">
               <span class="cand-name mono" :title="row.prediction">{{ row.prediction }}</span>
@@ -886,8 +938,10 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <div v-if="showDuty && detailAccount"><dt>当前排班</dt><dd>{{ duties[dutyOf(detailAccount)].label }}</dd></div>
           <div><dt>暂停原因</dt><dd>确认降智 · {{ sourceLabel(detailLease.source) }}</dd></div>
           <div><dt>首次暂停</dt><dd>{{ date(detailLease.firstPausedAt) }}</dd></div>
-          <div><dt>暂停到期</dt><dd>{{ date(detailLease.pausedUntil) }}</dd></div>
-          <div><dt>连续上限</dt><dd>{{ date(detailLease.maxPausedUntil) }}</dd></div>
+          <div><dt>解除策略</dt><dd>{{ detailLease.requireRecovery ? '确认恢复后解除' : '超时自动解除' }}</dd></div>
+          <div v-if="!detailLease.requireRecovery"><dt>暂停到期</dt><dd>{{ date(detailLease.pausedUntil) }}</dd></div>
+          <div><dt>{{ detailLease.requireRecovery ? '持续暂停提醒' : '连续上限' }}</dt><dd>{{ date(detailLease.maxPausedUntil) }}</dd></div>
+          <div v-if="paused(detailId)"><dt>恢复检测方式</dt><dd>{{ recoveryLabel }}</dd></div>
           <div><dt>下次复检</dt><dd>{{ detailNext }}</dd></div>
           <div><dt>累计次数</dt><dd>复检 {{ detailLease.recheckCount }} · 续期 {{ detailLease.renewCount }}</dd></div>
         </dl>
@@ -907,27 +961,39 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
       <div class="dlg">确认解除 {{ Object.keys(releaseVersions).length }} 个账户的暂停？即使尚未确认恢复，它们也将重新参与宿主选号。不会修改系统停用、冷却或分组。</div>
       <template #footer><ZButton :disabled="busy" @click="releaseOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="release">确认解除</ZButton></template>
     </ZDialog>
-    <ZDialog v-model="confirmOpen" :title="onlyRecovery ? '立即恢复复检' : '开始账户检测'" width="34rem" :close-on-click-modal="!busy">
+    <ZDialog v-model="confirmOpen" :title="audioCheck ? '音频快检（实验）' : onlyRecovery ? '立即恢复复检' : '开始账户检测'" width="34rem" :close-on-click-modal="!busy">
       <div class="dlg">
         <div class="dlg-summary">
           <div class="dlg-count"><b class="tabular">{{ confirmIds.length }}</b><span>个账户</span></div>
           <dl class="dlg-facts">
-            <div><dt>请求模型</dt><dd class="mono">{{ config?.requestModel || '—' }}</dd></div>
+            <div><dt>请求模型</dt><dd class="mono">{{ audioCheck || (allRecovery ? recoveryMode : config?.probeMode)==='audio' ? 'gpt-6.3-astra' : config?.requestModel || '—' }}</dd></div>
             <div><dt>计量 Key</dt><dd>{{ keyName }}</dd></div>
           </dl>
         </div>
         <div v-if="confirmAccounts.length" class="dlg-accounts"><span v-for="(name,i) in confirmAccounts.slice(0,6)" :key="i" class="pill group-pill">{{ name }}</span><span v-if="confirmAccounts.length > 6" class="pill tone-neutral">另 {{ confirmAccounts.length - 6 }} 个</span></div>
-        <ul class="dlg-notes">
-          <li v-if="config?.probeMode==='candy'">糖果题快检 · 每轮 1 题，回答 21 通过，连续答错 {{ config.confirmationRounds }} 轮确认降智。非数字或请求失败最多重试 {{ retriesFor(config) }} 次。</li>
-          <li v-else>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ retriesFor(config) }} 次。</li>
-          <li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li>
-        </ul>
-        <div v-if="config?.protection?.enabled || onlyRecovery" class="notice tone-warning"><ShieldAlert :size="15"/><span>{{ onlyRecovery ? '复检期间保留原暂停期限，按当前保护规则处理结果。' : '仅确认降智后限时排除。已暂停的账户转为恢复复检。' }}</span></div>
-        <div v-if="config?.autoDisable && !onlyRecovery" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
-        <div v-if="config?.autoMoveGroup && !onlyRecovery" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
+        <template v-if="audioCheck">
+          <ul class="dlg-notes">
+            <li>每个账户发送一次 0.5 秒合成音频，串行执行，不重试。最多 {{ confirmIds.length }} 次请求。</li>
+            <li v-if="chosen.length>confirmIds.length">已排除 {{ chosen.length-confirmIds.length }} 个非当班、班次达限、暂停或忙碌账户。</li>
+            <li>上游明确拒绝音频输入，直接判为降智。其他异常不判降智。</li>
+            <li>音频已接受不代表模型身份已验证。本次不自动停用、移组或暂停账户。</li>
+          </ul>
+        </template>
+        <template v-else>
+          <ul class="dlg-notes">
+            <li v-if="recoveryCount">{{ recoveryCount }} 个暂停账户按「{{ recoveryLabel }}」复检。<template v-if="recoveryMode==='audio'">每个账户仅请求一次 gpt-6.3-astra，完整接受音频视为复检通过。</template></li>
+            <li v-if="(allRecovery ? recoveryMode : config?.probeMode)==='audio'">音频快检只发一次请求，不重试。完整接受音频视为通过，明确不支持音频判为降智，其他异常无法判断。</li>
+            <li v-else-if="(allRecovery ? recoveryMode : config?.probeMode)==='candy'">糖果题快检 · 每轮 1 题，回答 21 通过，连续答错 {{ config?.confirmationRounds }} 轮确认降智。非数字或请求失败最多重试 {{ retriesFor(config) }} 次。</li>
+            <li v-else>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ retriesFor(config) }} 次。</li>
+            <li>提交后立即请求执行，离开页面后后台会继续处理排队任务。</li>
+          </ul>
+          <div v-if="config?.protection?.enabled || onlyRecovery" class="notice tone-warning"><ShieldAlert :size="15"/><span>{{ onlyRecovery ? '复检通过后按账户的解除策略处理。' : '确认降智后暂停调度。已暂停的账户转为恢复复检。' }}</span></div>
+          <div v-if="config?.autoDisable && !onlyRecovery" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后自动关闭该账户调度。</span></div>
+          <div v-if="config?.autoMoveGroup && !onlyRecovery" class="notice tone-warning"><TriangleAlert :size="15" aria-hidden="true" /><span>已开启：确认降智后移入 {{ allGroups.find(g=>g.id===config?.targetGroupId)?.name || config?.targetGroupId }}，替换原有分组。</span></div>
+        </template>
         <div v-if="error" class="notice tone-danger"><CircleAlert :size="15" aria-hidden="true" /><span>{{ error }}</span></div>
       </div>
-      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="submit">加入检测队列</ZButton></template>
+      <template #footer><ZButton :disabled="busy" @click="confirmOpen=false">取消</ZButton><ZButton type="primary" :loading="busy" @click="submit">{{ audioCheck ? '开始音频快检' : '加入检测队列' }}</ZButton></template>
     </ZDialog>
 
     <ZDialog v-model="deleteOpen" title="删除检测历史" width="32rem" :close-on-click-modal="!busy">
@@ -967,14 +1033,16 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           <dl class="rpt-facts">
             <template v-if="report.protectionWindow">
               <div><dt>首次暂停</dt><dd>{{ date(report.protectionWindow.firstPausedAt) }}</dd></div>
-              <div><dt>当时截止时间</dt><dd>{{ date(report.protectionWindow.pausedUntil) }}</dd></div>
+              <div v-if="report.protectionWindow.requireRecovery"><dt>解除策略</dt><dd>确认恢复后解除</dd></div>
+              <div v-else><dt>当时截止时间</dt><dd>{{ date(report.protectionWindow.pausedUntil) }}</dd></div>
               <div v-if="report.protectionWindow.nextCheckAt"><dt>当时计划复检</dt><dd>{{ date(report.protectionWindow.nextCheckAt) }}</dd></div>
             </template>
             <div v-if="report.protectionAction"><dt>调度保护</dt><dd>{{ protectionActions[report.protectionAction] }}</dd></div>
             <div><dt>请求模型</dt><dd class="mono" :title="report.config.requestModel">{{ report.config.requestModel }}</dd></div>
             <div><dt>检测轮次</dt><dd class="tabular">{{ report.rounds.length }} 轮</dd></div>
             <div><dt>采样尝试</dt><dd class="tabular">{{ report.attempts.length }} 次</dd></div>
-            <div v-if="candyReport"><dt>检测方式</dt><dd>糖果题快检</dd></div>
+            <div v-if="audioReport"><dt>检测方式</dt><dd>音频快检 · A1</dd></div>
+            <div v-else-if="candyReport"><dt>检测方式</dt><dd>糖果题快检</dd></div>
             <div v-else><dt>指纹库</dt><dd class="mono" :title="report.bankHash || undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
             <div><dt>{{ report.finishedAt ? '完成时间' : '创建时间' }}</dt><dd class="tabular" :title="when(report.finishedAt || report.createdAt)">{{ date(report.finishedAt || report.createdAt) }}</dd></div>
           </dl>
@@ -998,6 +1066,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <section v-if="report.cachedAt" class="rpt-section">
           <div class="rpt-section-head"><h3>旧版记录</h3><span class="help">原检测时间：{{ date(report.cachedAt) }}</span></div>
           <p class="help">旧版本沿用了历史结果，没有发起模型请求。本条不计入未降智统计，请重新检测以确认当前状态。</p>
+        </section>
+        <section v-else-if="audioReport" class="rpt-section">
+          <div class="rpt-section-head"><h3>音频快检</h3><span class="help">A1 · 0.5 秒合成 WAV · 单次判定</span></div>
+          <p v-if="report.verdict==='degraded'" class="help">上游返回 400 · invalid_value · input：Audio input is not supported by this model.</p>
+          <p class="help">这里只检测音频输入能力，不识别实际模型。{{ report.source==='recovery' ? '完整接受音频视为复检通过，按保护策略处理。' : report.globalAudio ? '全局检测按降智处理设置执行。' : '不自动处理账户。' }}</p>
         </section>
         <section v-else-if="candyReport" class="rpt-section">
           <div class="rpt-section-head">
@@ -1052,7 +1125,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <li v-for="(a,i) in report.attempts" :key="i" class="attempt" :class="{ failed: !!a.error }">
                 <span class="attempt-icon"><CircleAlert v-if="a.error" :size="15" /><CircleCheck v-else :size="15" /></span>
                 <div class="attempt-main">
-                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (candyReport ? '已收到数字回答' : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (audioReport ? (report.verdict==='degraded' ? '上游不支持音频输入' : '音频已接受') : candyReport ? '已收到数字回答' : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
                   <div v-if="a.diagnostics?.failure" class="attempt-meta">
                     <span v-if="a.diagnostics.failure.classification">失败分类 · <code>{{ a.diagnostics.failure.classification }}</code></span>
                     <span v-if="a.diagnostics.failure.code">错误码 · <code>{{ a.diagnostics.failure.code }}</code></span>

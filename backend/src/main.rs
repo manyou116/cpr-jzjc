@@ -1,4 +1,5 @@
 mod accounts;
+mod audio;
 mod banks;
 mod domain;
 mod engine;
@@ -67,6 +68,7 @@ fn registration() -> ManagementRegistration {
         ("POST", "api/config"),
         ("POST", "api/config/preview"),
         ("POST", "api/submit"),
+        ("POST", "api/submit-audio"),
         ("POST", "api/dispatch"),
         ("POST", "api/cancel"),
         ("POST", "api/delete"),
@@ -213,13 +215,18 @@ async fn handle(
             .map_err(host::fault)?;
             Ok(json!({"config":cfg}))
         }
-        ("POST", "api/submit") => {
+        ("POST", path @ ("api/submit" | "api/submit-audio")) => {
             let ids: Vec<String> = serde_json::from_value(body["accountIds"].clone())
                 .map_err(|_| host::fault("账户列表格式错误"))?;
             let id = body["requestId"]
                 .as_str()
                 .ok_or_else(|| host::fault("缺少提交ID"))?;
-            Ok(json!({"submitted":m.submit(h,ids,id,"manual").await?}))
+            let source = if path == "api/submit-audio" {
+                "audio"
+            } else {
+                "manual"
+            };
+            Ok(json!({"submitted":m.submit(h,ids,id,source).await?}))
         }
         ("POST", "api/cancel") => {
             m.cancel(h, body["id"].as_str(), cancel_source(&body)?)
@@ -419,10 +426,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manager = Arc::new(Mutex::new(manager));
     let background = manager.clone();
     let shutdown = manager.clone();
+    let cold = manager.clone();
     let plugin = PluginBuilder::from_json(include_bytes!("../../plugin.json"))?
         .on(methods::SCHEDULE_ACCOUNT, move |call| {
-            let result = scheduler.decide(&call.request);
-            async move { Ok(TypedReply::new(result)) }
+            let scheduler = scheduler.clone();
+            let cold = cold.clone();
+            async move {
+                // Only the very first OpenAI selection needs storage; never wait on a model call.
+                if call.request.provider == "openai" && !scheduler.ready() {
+                    let mut m = cold.lock().await;
+                    if !scheduler.ready() {
+                        let pending = host::state_get(&call.host, "control", "main")
+                            .await?
+                            .and_then(|r| r.value["promoteAt"].as_u64());
+                        m.protection.load(&call.host, pending).await?;
+                    }
+                }
+                Ok(TypedReply::new(scheduler.decide(&call.request)))
+            }
         })?
         .management(registration(), move |call| {
             let monitor = monitor.clone();

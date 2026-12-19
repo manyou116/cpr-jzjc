@@ -5,6 +5,9 @@ use crate::domain::{Config, ProbeDiagnostics, ProbeMode};
 /// Scheduling knobs (including retries and parallelism) are deliberately absent.
 impl Config {
     pub fn same_test(&self, other: &Self) -> bool {
+        if self.probe_mode == ProbeMode::Audio && other.probe_mode == ProbeMode::Audio {
+            return self.key_id == other.key_id;
+        }
         self.probe_mode == other.probe_mode
             && self.request_model == other.request_model
             && self.key_id == other.key_id

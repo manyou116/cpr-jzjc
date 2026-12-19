@@ -1,6 +1,6 @@
 {
   "name": "modeltrace-health-frontend",
-  "version": "2.1.40",
+  "version": "2.1.42",
   "private": true,
   "type": "module",
   "engines": {

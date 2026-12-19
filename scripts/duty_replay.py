@@ -51,11 +51,15 @@ def replay(scenario, duty, size):
         case.setUp()
         recovery = scenario.startswith('recovery')
         if recovery:
-            case.confirmed_config(protection={'enabled': True, 'intervalMinutes': 37}, failureRetries=3)
+            case.confirmed_config(protection={'enabled': True, 'intervalMinutes': 37, 'requireRecovery': scenario == 'recovery_strict'}, failureRetries=3)
             case.submit()
             case.host.tick()
             before = case.lease()
-            case.restart_lease(nextCheckAt=1)
+            if scenario == 'recovery_strict':
+                before.update(pausedUntil=2,maxPausedUntil=3)
+                case.restart_lease(nextCheckAt=1,pausedUntil=2,maxPausedUntil=3)
+            else:
+                case.restart_lease(nextCheckAt=1)
         else:
             case.arm_due_schedule(failureRetries=3, fastMode=False,
                                   requestRejectedAction='disable' if scenario == 'disable' else 'continue')
@@ -101,7 +105,7 @@ def main():
     failed = False
     for scenario, duty, size in [('schedule', 'offDuty', 130), ('disable', 'offDuty', 1),
                                  ('schedule', 'quotaReached', 1), ('recovery', 'offDuty', 1),
-                                 ('recovery_race', 'offDuty', 1), ('schedule', 'onDuty', 1)]:
+                                 ('recovery_strict', 'offDuty', 1), ('recovery_race', 'offDuty', 1), ('schedule', 'onDuty', 1)]:
         row = replay(scenario, duty, size)
         print(json.dumps(row, sort_keys=True), flush=True)
         if duty == 'onDuty':

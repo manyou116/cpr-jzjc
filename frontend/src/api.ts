@@ -65,6 +65,7 @@ export const api = {
   report: (id: string) => request<Report>('GET', `api/report?id=${encodeURIComponent(id)}`),
   save: (config: Config, revision: number) => request<{ revision: number; config: Config }>('POST', 'api/config', { config, revision }),
   previewConfig: (config: unknown) => request<{ config: Config }>('POST', 'api/config/preview', { config }),
+  audio: (accountIds: string[], requestId: string) => request<{submitted:string[]}>('POST', 'api/submit-audio', { accountIds, requestId }),
   submit: (accountIds: string[], requestId: string) => request<{submitted:string[]}>('POST', 'api/submit', { accountIds, requestId }),
   protections: (id?:string) => request<{protections: Protection[], error:string|null}>('GET', id ? `api/protection?accountId=${encodeURIComponent(id)}` : 'api/protection?brief=1'),
   filterStatus: () => request<FilterStatus>('GET', 'api/protection/status'),
@@ -86,6 +87,6 @@ export const api = {
 export const date = (value: number | string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
 export const percent = (n: number | null | undefined) => n == null ? '—' : `${(n * 100).toFixed(1)}%`
 export const active = (job?: Job) => !!job && ['queued', 'running'].includes(job.status)
-export const verdict = (s: string) => ({ not_measured: '非实测', degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')
+export const verdict = (s: string) => ({ audio_accepted: '音频已接受', not_measured: '非实测', degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')
 export const statusLabels: Record<string, string> = { normal: '正常', error: '异常', quota_paused: '额度暂停', quota_exhausted: '额度耗尽', rate_limited: '限流' }
 export const status = (a: Account) => !a.enabled ? '已停用' : (statusLabels[a.status] || a.status)

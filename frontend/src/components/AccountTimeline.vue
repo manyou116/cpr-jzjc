@@ -19,19 +19,20 @@ const result = (j: Job) => j.cachedAt ? 'not_measured' : j.status==='completed' 
 function tone(j:Job) {
   if (active(j)) return 'info'
   switch(result(j)) {
-    case 'no_match': return 'success'
+    case 'audio_accepted': case 'no_match': return 'success'
     case 'degraded': return 'danger'
     case 'cancelled': case 'interrupted': case 'not_measured': return 'neutral'
     default: return 'warning'
   }
 }
 const counts=computed(()=>{
-  const c={success:0,danger:0,warning:0,neutral:0,info:0,failed:0}
-  for (const j of recent.value) { c[tone(j)]++; if(j.status==='failed') c.failed++ }
+  const c={accepted:0,success:0,danger:0,warning:0,neutral:0,info:0,failed:0}
+  for (const j of recent.value) { if(result(j)==='audio_accepted') c.accepted++; else c[tone(j)]++; if(j.status==='failed') c.failed++ }
   return c
 })
 function evidence(j:Job) {
   if(j.cachedAt) return '—'
+  if(j.probeMode==='audio') return j.verdict==='degraded' ? '音频快检 · 不支持音频' : '音频快检'
   if(j.probeMode==='candy') return j.answer==null ? '—' : `回答 ${j.answer}`
   return j.prediction ? `${j.prediction} · ${j.probability==null?'仅排名':percent(j.probability)}` : '—'
 }
@@ -71,7 +72,7 @@ watch([index,expanded],()=>{
       </div>
       <template v-if="!compact">
         <span>→ 最新</span>
-        <div class="tl-counts"><span>未降智 {{ counts.success }}</span><span>降智 {{ counts.danger }}</span><span>失败 {{ counts.failed }}</span><span v-if="counts.warning>counts.failed">待确认 {{ counts.warning-counts.failed }}</span><span v-if="counts.info">进行中 {{ counts.info }}</span><span v-if="counts.neutral">其他 {{ counts.neutral }}</span></div>
+        <div class="tl-counts"><span>未降智 {{ counts.success }}</span><span v-if="counts.accepted">音频已接受 {{ counts.accepted }}</span><span>降智 {{ counts.danger }}</span><span>失败 {{ counts.failed }}</span><span v-if="counts.warning>counts.failed">待确认 {{ counts.warning-counts.failed }}</span><span v-if="counts.info">进行中 {{ counts.info }}</span><span v-if="counts.neutral">其他 {{ counts.neutral }}</span></div>
       </template>
     </div>
     <template v-if="!compact">

@@ -81,6 +81,9 @@ pub struct Control {
     pub config_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode_revision: Option<u64>,
+    // Durable migration intent, replayed after a cancelled/partial multi-shard save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promote_at: Option<u64>,
     pub job_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inserting: Vec<Intent>,
@@ -129,6 +132,7 @@ impl Default for Control {
             config: Config::default(),
             config_revision: 0,
             mode_revision: None,
+            promote_at: None,
             job_ids: vec![],
             inserting: vec![],
             active_bank: b.hash.clone(),
@@ -244,7 +248,10 @@ impl Manager {
                 .is_none_or(|b| b == &self.control.active_bank);
         if compatible
             && job.status == "completed"
-            && matches!(job.verdict.as_str(), "degraded" | "no_match")
+            && matches!(
+                job.verdict.as_str(),
+                "degraded" | "no_match" | "audio_accepted"
+            )
         {
             compatible = job.identity.is_some() && self.check_identity(host, i).await.is_ok();
         }
@@ -269,12 +276,13 @@ impl Manager {
             let p = &j.config.protection;
             j.protection_window = Some(ProtectionWindow {
                 first_paused_at: r.first_paused_at,
+                require_recovery: r.require_recovery,
                 paused_until: r.paused_until,
                 next_check_at: (action != "recovered"
                     && p.enabled
                     && p.auto_check
-                    && r.next_check_at < r.paused_until)
-                    .then_some(r.next_check_at),
+                    && r.active(r.next_check_at))
+                .then_some(r.next_check_at),
             });
         }
         j.protection_action = Some(action);
@@ -313,7 +321,6 @@ impl Manager {
         self.loaded = false;
         self.jobs.clear();
         self.dispatch = Default::default();
-        self.protection.load(host).await?;
         if let Some(mut r) = host::state_get(host, "control", "main").await? {
             if let Some(config) = r.value.get_mut("config") {
                 Config::strip_legacy_mode(config);
@@ -325,6 +332,8 @@ impl Manager {
             self.control = Control::default();
             self.version = None;
         }
+        self.protection.load(host, self.control.promote_at).await?;
+        self.finish_promotion(host).await?;
         // retentionDays 已废弃（1.15 起按账户保留最近 N 条），仅归一化旧字段。
         self.control.config.retention_days = HISTORY_RETENTION_DAYS;
         self.history.load(host, &self.control.job_ids).await?;
@@ -595,6 +604,17 @@ impl Manager {
         self.engine = engine;
         result
     }
+    async fn finish_promotion(&mut self, host: &HostClient) -> Result<(), PluginFault> {
+        if let Some(at) = self.control.promote_at {
+            if let Err(e) = self.protection.promote(host, at).await {
+                self.loaded = false;
+                return Err(e);
+            }
+            self.control.promote_at = None;
+            self.write_control(host).await?;
+        }
+        Ok(())
+    }
     pub async fn set_config(
         &mut self,
         host: &HostClient,
@@ -652,9 +672,17 @@ impl Manager {
         {
             self.dispatch = Default::default();
         }
+        if config.protection.enabled
+            && config.protection.require_recovery
+            && !(self.control.config.protection.enabled
+                && self.control.config.protection.require_recovery)
+        {
+            self.control.promote_at = Some(now());
+        }
         self.control.config = config;
         self.progress.set_dispatch_limit(self.concurrency());
         self.save(host).await?;
+        self.finish_promotion(host).await?;
         // 调小保留条数后立即生效。
         self.prune(host).await
     }
@@ -680,6 +708,10 @@ impl Manager {
         if request.is_empty() || request.len() > 128 || ids.is_empty() || ids.len() > 500 {
             return Err(fault("提交ID无效，或账户数量不在1至500之间"));
         }
+        let audio = source == "audio";
+        if audio && ids.len() > 10 {
+            return Err(fault("每批音频快检最多 10 个账户"));
+        }
         let mut unique = BTreeSet::new();
         if ids.iter().any(|id| id.len() > 128 || !unique.insert(id)) {
             return Err(fault("账户ID重复或过长"));
@@ -697,16 +729,36 @@ impl Manager {
         if cfg.key_id.is_empty() {
             return Err(fault("请先在参数配置页选择计量Key"));
         }
-        if !cfg.protection.enabled && source != "recovery" && source != "recovery_auto" {
+        if !audio && !cfg.protection.enabled && source != "recovery" && source != "recovery_auto" {
             Self::validate_target_group(host, &cfg, false).await?;
         }
         let rows = cycle.get(host, &self.accounts).await?;
         let known: BTreeSet<_> = self.control.job_ids.iter().map(String::as_str).collect();
+        // Retry of a partially eligible batch must not add accounts that became idle later.
+        if audio {
+            let prior: Vec<_> = ids
+                .iter()
+                .map(|id| {
+                    format!(
+                        "j-{}",
+                        &banks::hash(format!("audio:{request}:{id}").as_bytes())[..32]
+                    )
+                })
+                .filter(|key| known.contains(key.as_str()))
+                .collect();
+            if !prior.is_empty() {
+                return Ok(prior);
+            }
+        }
         let mut busy = BTreeSet::new();
         let mut by_source = BTreeSet::new();
+        let mut audio_busy = BTreeSet::new();
         for (j, _) in &self.jobs {
             if j.active() || j.actions_pending() {
                 busy.insert(j.account_id.as_str());
+                if j.is_audio() && !j.global_audio {
+                    audio_busy.insert(j.account_id.as_str());
+                }
             }
             if j.active() || (j.source == "recovery" && j.actions_pending()) {
                 by_source.insert((j.account_id.as_str(), j.source.as_str()));
@@ -738,6 +790,11 @@ impl Manager {
                     selected.push((key, None));
                     continue;
                 }
+            }
+            if audio_busy.contains(id.as_str())
+                || audio && (lease.is_some() || busy.contains(id.as_str()))
+            {
+                continue;
             }
             let source = if lease.is_some() {
                 if matches!(input_source, "schedule" | "error_code") {
@@ -777,7 +834,7 @@ impl Manager {
                 continue;
             }
             let Some(a) = rows.get(id) else {
-                if automatic {
+                if automatic || audio {
                     continue;
                 }
                 return Err(fault(format!("账户已不存在：{id}")));
@@ -788,7 +845,7 @@ impl Manager {
                 }
                 continue;
             }
-            if automatic && (!a.supported || !a.enabled) {
+            if (automatic || audio) && (!a.supported || !a.enabled) {
                 continue;
             }
             if !a.supported || !a.enabled {
@@ -896,9 +953,26 @@ impl Manager {
             trigger,
         } = intent;
         let mut task_config = cfg.clone();
+        // Keep audio in the manual queue but use its own idempotency key and snapshot.
+        let audio = source == "audio";
+        if generation.is_some()
+            && let Some(mode) = cfg.protection.recovery_mode
+        {
+            task_config.probe_mode = mode;
+        }
+        if audio || task_config.probe_mode == ProbeMode::Audio {
+            task_config.probe_mode = ProbeMode::Audio;
+            task_config.request_model = crate::audio::MODEL.into();
+            task_config.reasoning_effort = "low".into();
+            task_config.temperature = None;
+            task_config.failure_retries = 0;
+            task_config.confirmation_rounds = 1;
+            task_config.challenges_per_round = 1;
+            task_config.protection.enabled &= !audio;
+        }
         // Even after protection is switched off, an outstanding lease may
         // be checked manually. Never run legacy host mutations on recovery.
-        if generation.is_some() {
+        if generation.is_some() || audio {
             task_config.auto_disable = false;
             task_config.auto_move_group = false;
             task_config.request_rejected_action = RequestRejectedAction::Continue;
@@ -909,11 +983,14 @@ impl Manager {
             }
         }
         Job {
+            global_audio: !audio
+                && cfg.probe_mode == ProbeMode::Audio
+                && task_config.probe_mode == ProbeMode::Audio,
             cached_at: None,
             id,
             account_id,
             account_name,
-            source,
+            source: if audio { "manual".into() } else { source },
             status: "queued".into(),
             verdict: String::new(),
             message: trigger.as_ref().map_or_else(
@@ -923,7 +1000,7 @@ impl Manager {
             created_at,
             finished_at: None,
             next_at: 0,
-            protection_revision: (cfg.protection.enabled || generation.is_some())
+            protection_revision: (task_config.protection.enabled || generation.is_some())
                 .then_some(self.control.config_revision),
             mode_revision: self.control.mode_revision,
             protection_generation: generation,
@@ -2086,6 +2163,15 @@ impl Runner<'_> {
                 {
                     continue;
                 }
+                if self.jobs[i].0.is_audio()
+                    && !self.jobs[i].0.global_audio
+                    && self
+                        .jobs
+                        .iter()
+                        .any(|(j, _)| j.is_audio() && !j.global_audio && j.pending_probe)
+                {
+                    continue;
+                }
                 // Skipped indices remain unvisited for the next wave.
                 let recovery = self.jobs[i].0.source == "recovery";
                 if recovery && recovering >= recovery_limit {
@@ -2527,7 +2613,9 @@ impl Runner<'_> {
     /// Grades the stored sample of one job. Probes never run here: a job
     /// reaches this method only with a validated sample ready for scoring.
     async fn score_ready(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
-        if self.jobs[i].0.is_candy() || !self.jobs[i].0.round_ready() {
+        if self.jobs[i].0.config.probe_mode != ProbeMode::Fingerprint
+            || !self.jobs[i].0.round_ready()
+        {
             return Ok(());
         }
         // Scoring starts only when the callback still holds a safe share of
@@ -2700,9 +2788,19 @@ impl Manager {
         {
             return Err(fault("暂停已解除、到期或版本已变化，不再复检"));
         }
-        // For candy there is no detector IO between validation and dispatch.
+        let job = &self.jobs[i].0;
+        if job.is_audio()
+            && ((job.protection_generation.is_none()
+                && self.protection.active(&job.account_id).is_some())
+                || job.config.request_model != crate::audio::MODEL
+                || job.round_attempts != 0)
+        {
+            return Err(fault("音频快检资格已变化，停止本次请求"));
+        }
+        // For quick checks there is no detector IO between validation and dispatch.
         // Persist the challenge together with pending_probe before any model IO.
-        let compact = self.control.config.fast_mode && self.jobs[i].0.is_candy();
+        let compact =
+            self.control.config.fast_mode && job.config.probe_mode != ProbeMode::Fingerprint;
         let queued = self.jobs[i].0.status == "queued";
         if queued {
             let ident = self.check_identity(host, i).await?;
@@ -2715,7 +2813,7 @@ impl Manager {
                 return Err(fault("账户身份已变化，停止自动恢复"));
             }
             self.jobs[i].0.identity = Some(ident);
-            if !self.jobs[i].0.is_candy() {
+            if self.jobs[i].0.config.probe_mode == ProbeMode::Fingerprint {
                 let bank = self.active_bank();
                 self.jobs[i].0.bank_hash = Some(bank.hash);
                 self.jobs[i].0.bank_commit = Some(bank.commit);
@@ -2729,7 +2827,13 @@ impl Manager {
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
                 .phase(&self.jobs[i].0.id, "preparing", json!({}));
-            if self.jobs[i].0.is_candy() {
+            if self.jobs[i].0.is_audio() {
+                self.jobs[i].0.challenges = vec![Challenge {
+                    id: crate::audio::ID.into(),
+                    prompt: String::new(),
+                    expected_count: 0,
+                }];
+            } else if self.jobs[i].0.is_candy() {
                 self.jobs[i].0.challenges = vec![crate::engine::candy_challenge()];
             } else {
                 self.jobs[i].0.challenges =
@@ -2856,12 +2960,26 @@ impl Manager {
         }
         let j = &self.jobs[i].0;
         if outcome.attempt != j.round_attempts
+            || j.is_audio() != (outcome.challenge_id == crate::audio::ID)
             || j.is_candy() != (outcome.challenge_id == crate::engine::CANDY_ID)
             || j.challenges.get(j.samples.len()).is_none_or(|c| {
                 c.id != outcome.challenge_id || c.expected_count != outcome.expected_count
             })
         {
             return Err(fault("探针回执与任务轮次不一致"));
+        }
+        if j.is_audio() {
+            if j.global_audio && outcome.diagnostics.kind != crate::audio::UNSUPPORTED {
+                let cfg = self.control.config.clone();
+                self.dispatch
+                    .observe(&cfg, &outcome.diagnostics, outcome.error.is_none(), now());
+                self.progress.set_dispatch_limit(self.concurrency());
+            }
+            let j = &mut self.jobs[i].0;
+            if let Some(verdict) = crate::audio::record(j, outcome) {
+                self.complete_round(i, verdict, None, None);
+            }
+            return self.save_probe_job(host, i).await.map(|()| false);
         }
         if outcome.text.is_some() && self.remaining() < std::time::Duration::from_millis(350) {
             self.progress.phase(&j.id, "waiting_validation", json!({}));

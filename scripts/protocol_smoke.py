@@ -579,6 +579,56 @@ class Integration(unittest.TestCase):
         self.assertEqual(self.schedule_decision()['decision'],'delegate')
         self.assertEqual(self.host.updates,[])
 
+    def test_protection_strict_across_expiry_gc_restart_and_release(self):
+        self.confirmed_config(protection={'enabled':True,'requireRecovery':True,'earlyRelease':False,
+            'firstMinutes':1440,'recoveryMode':'candy'},failureRetries=0)
+        self.submit();self.host.tick();r=self.lease();self.assertTrue(r['requireRecovery'])
+        self.assertGreater(self.host.pause_reports[-1][0]['until_ms'],r['maxPausedUntil'])
+        self.restart_lease(firstPausedAt=1,pausedUntil=2,maxPausedUntil=3,nextCheckAt=1)
+        self.candy_replies('23',None,'21');self.host.tick()
+        self.assertEqual(self.lease()['events'][-1]['action'],'degraded')
+        self.assertGreater(self.lease()['nextCheckAt'],time.time()*1000)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        for n,action in enumerate(['failed','recovered']):
+            self.fast_submit('strict-'+str(n));self.host.tick()
+            self.assertEqual(self.lease()['events'][-1]['action'],action)
+            self.assertEqual(self.schedule_decision()['decision'],'delegate' if n else 'delegate_filtered')
+        self.assertEqual(self.host.pause_reports[-1],[])
+
+    def test_protection_strict_migration_replay_and_cold_scheduler(self):
+        self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick();r=self.lease()
+        h=self.host;b=h.request('api/bootstrap');b['config']['protection']['requireRecovery']=True
+        h.fail_put=lambda key,val:key[0]=='protection'
+        h.request('api/config',{'config':b['config'],'revision':b['configRevision']},ok=False)
+        state=copy.deepcopy(h.state);h.close();self.host=Host(state=state);self.addCleanup(self.host.close)
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered')
+        self.host.request('api/bootstrap');self.assertTrue(self.lease()['requireRecovery'])
+        self.assertNotIn('promoteAt',self.host.state[('control','main')]['value'])
+        self.config(protection={'enabled':False})
+        self.restart_lease(pausedUntil=1,maxPausedUntil=2,nextCheckAt=1);self.host.tick()
+        self.assertEqual(self.schedule_decision()['decision'],'delegate_filtered');self.assertFalse(self.host.executions)
+        self.host.request('api/protection/release',{'expected':{'acct-test':r['lastJobId']}})
+        self.assertEqual(self.schedule_decision()['decision'],'delegate')
+        self.config(protection={'enabled':True,'requireRecovery':True});self.assertEqual(self.schedule_decision()['decision'],'delegate')
+
+    def test_protection_strict_audio_recovery(self):
+        self.confirmed_config(protection={'enabled':True,'requireRecovery':True,'recoveryMode':'audio'})
+        self.submit();self.host.tick();self.restart_lease(pausedUntil=1,maxPausedUntil=2,nextCheckAt=1)
+        h=self.host;original=h.callback
+        def cb(method,p,body):
+            if method=='host.model.stream_read':
+                if mode=='partial':return model_events({'type':'response.output_text.delta','delta':'OK'},end=True)
+                if mode=='reject':return model_events({'type':'error','status':400,'code':'invalid_value','param':'input','message':'Audio input is not supported by this model.'})
+                return model_events({'type':'response.completed','response':{'status':'completed','output':[]}},end=True)
+            return original(method,p,body)
+        h.callback=cb
+        for n,(mode,action) in enumerate([('partial','failed'),('reject','degraded'),('accepted','recovered')]):
+            if n:self.fast_submit(mode)
+            h.tick();self.assertEqual(self.lease()['events'][-1]['action'],action)
+            self.assertEqual(len(h.executions),n+1);self.assertEqual(h.executions[-1][1]['model'],'gpt-6.3-astra')
+            self.assertEqual(self.schedule_decision()['decision'],'delegate' if n==2 else 'delegate_filtered')
+        self.assertFalse(h.updates)
+
     def test_protection_expiry_no_maintenance(self):
         self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick()
         self.restart_lease(pausedUntil=int(time.time()*1000)+2000)
@@ -2030,6 +2080,119 @@ class Integration(unittest.TestCase):
         self.host.fail_model=True
         self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'quick-reject'})
         self.host.tick(2);self.assertEqual(len(self.host.executions),4);self.assertEqual(self.host.updates,[])
+
+    def test_audio_single_direct_verdict(self):
+        import base64,io,wave
+        self.config(probeMode='candy',failureRetries=9,confirmationRounds=3,autoDisable=True,
+                    requestRejectedAction='disable',autoMoveGroup=True,targetGroupId='group-degraded')
+        h=self.host;original=h.callback
+        error={'code':'invalid_value','message':'Audio input is not supported by this model.','param':'input'}
+        def callback(method,p,body):
+            if method=='host.model.execute_stream':
+                original(method,p,body)
+                raise SimulatedFault('do-not-persist',send_state='sent',http_status=400,
+                    details={'provider':{'raw_upstream_error':json.dumps({'error':error,'secret':'do-not-persist'})}})
+            return original(method,p,body)
+        h.callback=callback
+        data={'accountIds':['acct-test'],'requestId':'a1'}
+        job=h.request('api/submit-audio',data)['submitted'][0];h.tick(3)
+        self.assertEqual(h.request('api/submit-audio',data)['submitted'],[job])
+        self.assertEqual(len(h.executions),1); params,body=h.executions[0]
+        self.assertEqual(params['account_id'],'acct-test');self.assertEqual(body['model'],'gpt-6.3-astra')
+        audio=body['input'][0]['content'][1]; self.assertEqual(audio['type'],'input_audio')
+        url=audio['audio_url'];self.assertTrue(url.startswith('data:audio/wav;base64,'))
+        with wave.open(io.BytesIO(base64.b64decode(url.split(',')[1],validate=True))) as w:
+            self.assertEqual(w.getparams()[:4],(1,2,16000,8000))
+        self.assertFalse(body['store']);self.assertTrue(body['stream'])
+        self.assertNotIn('do-not-persist',str(h.state));self.assertNotIn('data:audio',str(h.state))
+        self.assertEqual((h.disable_calls,h.move_calls),(0,0));self.assertTrue(h.enabled)
+        self.assertEqual(h.request('api/bootstrap')['config']['probeMode'],'candy')
+        self.restart_lease();h=self.host;h.tick();self.assertFalse(h.executions)
+        r=h.request('api/report?id='+job);j=h.request('api/jobs')['jobs'][0]
+        self.assertEqual((j['probeMode'],j['verdict'],r['status'],r['verdict']),('audio','degraded','completed','degraded'))
+        self.assertIsNone(r['rounds'][0]['score']);self.assertIsNone(j['prediction']);self.assertIsNone(j['bankHash'])
+        self.assertEqual(r['attempts'][0]['diagnostics']['kind'],'audio_unsupported')
+        self.assertEqual(r['config']['failureRetries'],0);self.assertEqual(r['config']['confirmationRounds'],1)
+
+    def test_audio_strict_evidence_and_no_protection(self):
+        h=self.host;original=h.callback
+        self.config(protection={'enabled':True},fastMode=True,failureRetries=4)
+        err={'code':'invalid_value','message':'Audio input is not supported by this model.','param':'input'}
+        def callback(method,p,body):
+            if method=='host.model.execute_stream' and mode in ('not_sent','wrong_status','byte_body'):
+                original(method,p,body)
+                raise SimulatedFault('reject',send_state='not_sent' if mode=='not_sent' else 'sent',http_status=403 if mode=='wrong_status' else 400,
+                    details={'provider':{'response':{'body':list(raw({'error':err}))}}})
+            if method=='host.model.stream_read':
+                if mode=='success':return model_events({'type':'response.completed','response':{'output':[]}},end=True)
+                if mode=='partial':return model_events({'type':'response.output_text.delta','delta':'OK'},end=True)
+                e=dict(err); event={'type':'response.failed','response':{'error':e},'status':400}
+                if mode=='other': e['param']='input_audio.format'
+                if mode=='missing':del event['status']
+                if mode=='wrong_code':e['code']='invalid_audio'
+                if mode=='wrong_message':e['message']='Invalid audio format.'
+                if mode=='rate':event['status']=429
+                return model_events(event,end=True)
+            return original(method,p,body)
+        h.callback=callback
+        for n,mode in enumerate(['success','sse','other','missing','wrong_code','wrong_message','rate','partial','not_sent','wrong_status','byte_body'],1):
+            j=h.request('api/submit-audio',{'accountIds':['acct-test'],'requestId':mode})['submitted'][0];h.tick(2)
+            r=h.request('api/report?id='+j)
+            verdict={'sse':'degraded','byte_body':'degraded','success':'audio_accepted'}.get(mode,'inconclusive')
+            self.assertEqual((r['verdict'],len(h.executions)),(verdict,n),mode)
+            self.assertFalse(h.request('api/protection')['protections']);self.assertFalse(h.updates)
+
+    def test_audio_protected_account_skipped(self):
+        self.confirmed_config(protection={'enabled':True});self.submit();self.host.tick()
+        lease=self.lease();calls=len(self.host.executions)
+        res=self.host.request('api/submit-audio',{'requestId':'audio-lease','accountIds':['acct-test']})
+        self.assertEqual(res['submitted'],[]);self.host.tick()
+        self.assertEqual(self.lease(),lease);self.assertEqual(len(self.host.executions),calls)
+
+    def test_audio_batch_and_admission(self):
+        h=self.host;self.config(fastMode=True);ids=self.pool(11)
+        h.request('api/submit-audio',{'accountIds':ids,'requestId':'oversize'},ok=False)
+        b=h.request('api/bootstrap');b['config']['probeMode']='unknown'
+        h.request('api/config',{'config':b['config'],'revision':b['configRevision']},ok=False)
+        h.additional_accounts[0]['scheduleDuty']='offDuty';h.additional_accounts[1]['scheduleDuty']='quotaReached'
+        h.additional_accounts[2]['enabled']=False
+        self.submit();data={'accountIds':ids[:7],'requestId':'batch'}
+        submitted=h.request('api/submit-audio',data)['submitted'];self.assertEqual(len(submitted),3)
+        h.tick(4);self.assertEqual([p['account_id'] for p,b in h.executions if b['model']=='gpt-6.3-astra'],ids[4:7])
+        self.assertEqual(h.request('api/submit-audio',data)['submitted'],submitted)
+        self.assertTrue(all(h.request('api/report?id='+j)['verdict']=='audio_accepted' for j in submitted))
+
+    def test_global_audio_batch(self):
+        h=self.host;ids=self.pool(12);self.config(probeMode='audio',maxConcurrency=4,fastMode=True,confirmationRounds=5,failureRetries=9)
+        h.model_read_delay=0.08
+        data={'accountIds':ids,'requestId':'global-audio'}
+        submitted=h.request('api/submit',data)['submitted'];h.tick(3)
+        self.assertEqual(len(submitted),12);self.assertEqual(len(h.executions),12)
+        self.assertTrue(all(b['model']=='gpt-6.3-astra' and b['input'][0]['content'][1]['type']=='input_audio' for _,b in h.executions))
+        self.assertTrue(all(j['verdict']=='no_match' and j['attemptCount']==1 and not j['bankHash'] for j in h.request('api/jobs')['jobs']))
+
+    def test_global_audio_schedule_and_log(self):
+        self.config(probeMode='audio',schedule={'enabled':True,'scope':'ids','accountIds':['acct-test']})
+        self.host.state[('control','main')]['value']['nextDue']=1;self.restart_lease()
+        self.host.tick();self.error_log('global-log');self.host.tick()
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertEqual({j['source'] for j in jobs},{'schedule','error_code'})
+        self.assertTrue(all(j['probeMode']=='audio' and j['verdict']=='no_match' for j in jobs))
+
+    def test_global_audio_actions(self):
+        self.config(probeMode='audio',confirmationRounds=5,failureRetries=8,protection={'enabled':True,'requireRecovery':True})
+        h=self.host;original=h.callback
+        def callback(method,p,body):
+            if method=='host.model.stream_read' and mode!='ok':
+                return model_events({'type':'error','status':400,'code':'invalid_value','param':mode,'message':'Audio input is not supported by this model.'},end=True)
+            return original(method,p,body)
+        h.callback=callback;mode='input';self.submit();h.tick();self.assertTrue(self.lease()['requireRecovery'])
+        for mode,action in [('bad','failed'),('input','degraded'),('ok','recovered')]:
+            self.fast_submit(mode);h.tick();self.assertEqual(self.lease()['events'][-1]['action'],action)
+        self.config(protection={'enabled':False},autoDisable=True,requestRejectedAction='disable')
+        mode='other';self.fast_submit('other');h.tick();self.assertEqual(h.disable_calls,0)
+        mode='input';self.fast_submit('disable');h.tick();self.assertEqual(h.disable_calls,1)
+        self.assertEqual(len(h.executions),6)
 
     def test_candy_schedule_and_log_trigger(self):
         self.config(probeMode='candy',schedule={'enabled':True,'scope':'ids','accountIds':['acct-test']})

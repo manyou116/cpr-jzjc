@@ -573,20 +573,28 @@ pub async fn execute(
     progress: std::sync::Arc<crate::progress::Progress>,
 ) -> Result<ExecutionResult, Box<ExecutionError>> {
     let cfg = &job.config;
-    let mut body = json!({"model":cfg.request_model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
-    if job.is_candy() {
-        body["tool_choice"] = json!("none");
-    }
-    if let Some(t) = cfg.temperature {
-        body["temperature"] = json!(t);
-    }
-    if !cfg.reasoning_effort.is_empty() {
-        body["reasoning"] = json!({"effort":cfg.reasoning_effort});
-    }
+    let body = if job.is_audio() {
+        crate::audio::body()
+    } else {
+        let mut body = json!({"model":cfg.request_model,"input":[{"role":"user","content":[{"type":"input_text","text":prompt}]}],"stream":true,"store":false,"max_output_tokens":cfg.max_output_tokens});
+        if job.is_candy() {
+            body["tool_choice"] = json!("none");
+        }
+        if let Some(t) = cfg.temperature {
+            body["temperature"] = json!(t);
+        }
+        if !cfg.reasoning_effort.is_empty() {
+            body["reasoning"] = json!({"effort":cfg.reasoning_effort});
+        }
+        body
+    };
     let mut stream = None;
     let mut request_id = None;
     let started = tokio::time::Instant::now();
-    let mut response = StreamResponse::default();
+    let mut response = StreamResponse {
+        audio: job.is_audio(),
+        ..Default::default()
+    };
     let configured_deadline = (cfg.timeout_seconds != 0)
         .then(|| started.checked_add(std::time::Duration::from_secs(cfg.timeout_seconds)))
         .flatten();
@@ -711,10 +719,23 @@ pub async fn execute(
         ),
         failure: None,
     };
+    // Audio is a capability probe: never persist generated text or accept an incomplete stream.
+    if job.is_audio()
+        && kind == "completed"
+        && matches!(&result, Ok(Ok(())))
+        && !progress.is_cancelled(&job.id)
+    {
+        return Ok(ExecutionResult {
+            request_id: request_id.unwrap_or_default(),
+            text: String::new(),
+            diagnostics,
+        });
+    }
     // Only clean EOF, an output limit, or our own deadline can salvage text.
     // Protocol errors, explicit upstream failures and cancellation stay failures.
     if (response.terminal.is_some() || timed_out || matches!(&result, Ok(Ok(()))))
         // A numeric prefix is never evidence for passing a quick check.
+        && !job.is_audio()
         && (!job.is_candy() || kind == "completed")
         && !progress.is_cancelled(&job.id)
         && let Some(text) = response.text()
@@ -726,12 +747,14 @@ pub async fn execute(
         });
     }
     let mut blocked = false;
+    let mut unsupported = false;
     let (message, typed_permanent, failure) = match result {
         Ok(Err(e)) => {
             let permanent = matches!(
                 e.code,
                 ErrorCode::InvalidInput | ErrorCode::PermissionDenied
             ) || matches!(e.http_status, Some(400 | 401 | 403 | 404));
+            unsupported = job.is_audio() && crate::audio::unsupported(&e);
             let failure = probe_failure(&e);
             // 排队期间可能已下班。只复核未发出的无可用账号错误，不能把真实拥塞当成排班。
             if e.send_state == gateway_plugin_sdk::SendState::NotSent
@@ -779,6 +802,8 @@ pub async fn execute(
     // Keep raw host faults, provider bodies and headers out of user-visible records.
     let kind = if blocked {
         "schedule_blocked"
+    } else if unsupported {
+        crate::audio::UNSUPPORTED
     } else if timed_out && host_limited {
         "host_budget_timeout"
     } else if timed_out {
@@ -790,7 +815,9 @@ pub async fn execute(
     };
     Err(Box::new(ExecutionError {
         request_id,
-        message: if timed_out && host_limited {
+        message: if job.is_audio() {
+            "音频快检未收到完整成功回执".into()
+        } else if timed_out && host_limited {
             format!(
                 "宿主调用预算超时（本次请求窗口约{:.1}秒，正文{:.1}KB，流数据{:.1}KB）",
                 budget_ms.unwrap_or_default() as f64 / 1000.0,
@@ -833,6 +860,7 @@ pub async fn execute(
 /// Terminal snapshots replace deltas so retransmitted text is not counted twice.
 #[derive(Default)]
 struct StreamResponse {
+    audio: bool,
     received_bytes: usize,
     pending: Vec<u8>,
     delta: String,
@@ -915,6 +943,15 @@ impl StreamResponse {
                 self.reasoning_delta_bytes += value["delta"].as_str().unwrap_or("").len();
             }
             "response.completed" | "response.incomplete" => {
+                if self.audio
+                    && (!value["response"].is_object()
+                        || !value["response"]["error"].is_null()
+                        || value["response"]["status"]
+                            .as_str()
+                            .is_some_and(|s| s != "completed"))
+                {
+                    return Err(fault("音频请求未正常结束"));
+                }
                 self.snapshot(&value["response"]);
                 if value["type"] == "response.completed" {
                     self.terminal = Some("completed");
@@ -930,6 +967,26 @@ impl StreamResponse {
                     .filter(|e| e.is_object())
                     .or_else(|| value.pointer("/response/error"))
                     .unwrap_or(&value);
+                // A provider SSE error can follow a successful HTTP handshake.
+                // Do not infer an inner HTTP status from the message alone.
+                let status = [
+                    &value["status"],
+                    &value["status_code"],
+                    &error["status"],
+                    &error["status_code"],
+                    &value["response"]["status_code"],
+                ]
+                .into_iter()
+                .find_map(Value::as_u64);
+                if self.audio && status == Some(400) && crate::audio::matches_error(error) {
+                    let mut rejection = fault("模型不支持音频输入");
+                    rejection.http_status = Some(400);
+                    rejection.send_state = gateway_plugin_sdk::SendState::Sent;
+                    rejection.details = Some(
+                        json!({"kind":"invalid_request","code":"invalid_value","error":error}),
+                    );
+                    return Err(rejection);
+                }
                 let code = failure_token(&error["code"]);
                 let retry_header = |name: &str| {
                     [&error["headers"][name], &value["headers"][name]]
@@ -1094,6 +1151,27 @@ mod tests {
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["account_id"], "account-with-proxy");
         assert_eq!(value["provider"], "openai");
+    }
+
+    #[test]
+    fn audio_fragmented_sse_requires_explicit_status() {
+        let data = json!({"type":"error", "status":400, "error":{"code":"invalid_value", "param":"input", "message":"Audio input is not supported by this model."}});
+        let frame = format!("event: error\r\ndata: {data}\r\n\r\n");
+        let mut response = StreamResponse {
+            audio: true,
+            ..Default::default()
+        };
+        response.sse(&frame.as_bytes()[..30]).unwrap();
+        let err = response.sse(&frame.as_bytes()[30..]).unwrap_err();
+        assert!(crate::audio::unsupported(&err));
+        let mut missing = data.clone();
+        missing.as_object_mut().unwrap().remove("status");
+        assert!(!crate::audio::unsupported(
+            &response.event(missing).unwrap_err()
+        ));
+        assert!(!crate::audio::unsupported(
+            &StreamResponse::default().event(data).unwrap_err()
+        ));
     }
 
     #[test]

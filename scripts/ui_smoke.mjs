@@ -37,7 +37,7 @@ try {
       else if(input.path==='api/protection'){
         const q=new URLSearchParams(input.query), id=q.get('accountId')
         const records=(f.leases||[]).filter(r=>!id||r.accountId===id)
-        result={protections:q.get('brief')==='1'?records.map(({accountId,pausedUntil,releasedAt,lastJobId,events})=>({accountId,pausedUntil,releasedAt,lastJobId,events:events.slice(-1)})):records,error:null}
+        result={protections:q.get('brief')==='1'?records.map(({accountId,requireRecovery,maxPausedUntil,pausedUntil,releasedAt,lastJobId,events})=>({accountId,requireRecovery,maxPausedUntil,pausedUntil,releasedAt,lastJobId,events:events.slice(-1)})):records,error:null}
       }
       else if(input.path==='api/protection/release'){
         const ids=Object.keys(JSON.parse(input.body).expected)
@@ -58,6 +58,11 @@ try {
       else if(input.path==='api/delete'){const data=JSON.parse(input.body),ids=data.ids||[data.id];let skipped=0;b.jobs=b.jobs.filter(j=>{if(!ids.includes(j.id))return true;if(['queued','running'].includes(j.status)){skipped++;return true}return false});result={deleted:ids.length-skipped,skipped}}
       else if(input.path==='api/retry-group'){f.report.groupState=b.jobs[0].groupState='moved';f.report.groupError=null;f.report.message=b.jobs[0].message='已确认降智；已关闭账户调度；已移入指定分组';f.revision++}
       else if(input.path==='api/dispatch' && f.dispatchReady)await new Promise(resolve=>{window.finishDispatch=resolve})
+      else if(input.path==='api/submit-audio'){
+        const job={...b.jobs[0],id:'audio-a1',probeMode:'audio',verdict:'degraded',status:'completed',prediction:null,probability:null,bankHash:null,attemptCount:1,roundCount:1,message:'上游明确拒绝音频输入（400 · invalid_value · input）'}
+        b.jobs.unshift(job);f.reports={'audio-a1':{...f.report,...job,config:{...b.config,probeMode:'audio',requestModel:'gpt-6.3-astra'},rounds:[{number:1,verdict:'degraded',score:null}],attempts:[{requestId:'mock-audio',at:Date.now(),error:null}]}}
+        f.revision++;result={submitted:[job.id]}
+      }
       else if(input.path==='api/submit')result={submitted:['ui-test']}
       else if(input.path==='api/banks/check'){b.banks.update.available={...b.banks.active,commit:'b'.repeat(40),hash:'c'.repeat(64)};b.banks.update.added=['new-model'];b.banks.update.checkedAt=Date.now();result=b.banks}
       else if(input.path==='api/banks/apply'){b.banks.previous=b.banks.active;b.banks.active=b.banks.update.available;b.banks.update.available=null;result=b.banks}
@@ -141,6 +146,21 @@ try {
   await page.setViewportSize({width:390,height:900})
   assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth))
   await page.screenshot({path:resolve(shots,'duty-mobile.png'),animations:'disabled'})
+  await page.getByRole('button',{name:'音频快检（1）',exact:true}).click()
+  const audioDialog=page.getByRole('dialog',{name:'音频快检（实验）'})
+  await audioDialog.waitFor();assert.match(await audioDialog.innerText(),/已排除 1 个/)
+  assert.match(await audioDialog.innerText(),/gpt-6.3-astra/)
+  await page.screenshot({path:resolve(shots,'audio-mobile.png'),animations:'disabled'})
+  await audioDialog.getByRole('button',{name:'开始音频快检'}).click()
+  await page.getByLabel('音频快检统计').getByText('确认降智 1',{exact:true}).waitFor()
+  assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/submit-audio').map(c=>JSON.parse(c.body).accountIds)),[['acct-test']])
+  await page.setViewportSize({width:1440,height:1050})
+  await page.getByRole('button',{name:'确认降智 1',exact:true}).click()
+  assert.equal(await page.locator('tbody .identity b').count(),1)
+  await page.locator('tbody').getByRole('button',{name:'报告',exact:true}).click()
+  await page.getByText(/Audio input is not supported by this model/).waitFor()
+  assert.equal(await page.getByRole('dialog').getByText('最高候选',{exact:true}).count(),0)
+  await page.screenshot({path:resolve(shots,'audio-report.png'),animations:'disabled'})
   await page.setViewportSize({width:1440,height:1050})
   await page.reload()
   await page.getByText('未降智',{exact:true}).first().waitFor()
@@ -828,6 +848,21 @@ try {
   assert.equal(await page.locator('tbody').getByText('空白目标组',{exact:true}).count(),3)
   assert.equal(await moveButton.count(),0)
   assert.deepEqual(await page.evaluate(()=>window.__calls.filter(c=>c.method==='POST').map(c=>[c.path,JSON.parse(c.body)])),[['api/move-group',{accountIds:['acct-test','acct-2','acct-3'],groupId:'new-empty'}]])
+  await page.goto('http://plugin.test/')
+  await page.getByRole('button',{name:'参数配置',exact:true}).click()
+  await page.getByText('音频快检',{exact:true}).click()
+  await page.getByText('请求模型（固定）',{exact:true}).waitFor()
+  assert.equal(await page.getByLabel('每轮挑战数',{exact:true}).count(),0)
+  await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.probeMode==='audio')
+  await page.screenshot({path:resolve(shots,'global-audio.png'),animations:'disabled'})
+  await page.getByRole('button',{name:'判定与复测',exact:true}).click()
+  assert.equal(await page.getByRole('spinbutton').count(),0)
+  await page.getByRole('button',{name:'账户检测',exact:true}).click()
+  await page.getByLabel('选择 user@example.com',{exact:true}).locator('..').click()
+  await page.getByRole('button',{name:'检测所选（1）'}).click()
+  await page.getByRole('dialog').getByText('gpt-6.3-astra',{exact:true}).waitFor()
+  await page.getByRole('dialog').getByText(/音频快检只发一次请求/).waitFor()
   // A single saved mode applies to the queue. Reports use the job snapshot.
   await page.goto('http://plugin.test/')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()
@@ -946,18 +981,25 @@ try {
   await page.getByLabel('确认降智后临时暂停调度',{exact:true}).locator('..').click()
   await page.getByText('可以直接保存，无需清空队列。',{exact:false}).waitFor()
   await page.getByRole('spinbutton',{name:'单次暂停（小时）'}).fill('8')
+  await page.getByRole('radio',{name:'确认恢复后解除（推荐）'}).check()
+  await page.getByRole('spinbutton',{name:'持续暂停提醒（小时）'}).fill('6')
+  await page.getByLabel('恢复检测方式',{exact:true}).click()
+  await page.getByRole('option',{name:'音频快检',exact:true}).click()
+  await page.getByText(/完整接受音频视为通过/).waitFor()
+  await page.screenshot({path:resolve(shots,'strict-settings.png'),animations:'disabled'})
   await page.getByRole('button',{name:'保存全部参数',exact:true}).click()
-  await page.waitForFunction(()=>window.__fixture.bootstrap.config.protection.hours===8)
+  await page.waitForFunction(()=>window.__fixture.bootstrap.config.protection.hours===8 && window.__fixture.bootstrap.config.protection.requireRecovery && window.__fixture.bootstrap.config.protection.recoveryMode==='audio')
   await page.getByText('参数已保存。新任务使用新模式，已有任务继续检测并保留报告。',{exact:true}).waitFor()
   assert.equal(await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/jobs').length),jobReads)
   await page.evaluate(()=>{
     const f=window.__fixture,t=Date.now()
-    f.leases=['acct-test','acct-2'].map((accountId,i)=>({accountId,firstPausedAt:t-60000,pausedUntil:t+3600000,maxPausedUntil:t+7200000,nextCheckAt:t+1500000,recheckCount:0,renewCount:0,source:'manual',lastJobId:'fixture-'+i,releasedAt:null,events:[{at:t-60000,action:'paused'}]}))
+    f.leases=['acct-test','acct-2'].map((accountId,i)=>({accountId,requireRecovery:true,firstPausedAt:t-90000000,pausedUntil:t-3600000,maxPausedUntil:t-7200000,nextCheckAt:t+1500000,recheckCount:0,renewCount:0,source:'manual',lastJobId:'fixture-'+i,releasedAt:null,events:[{at:t-60000,action:'paused'}]}))
     f.revision++;document.dispatchEvent(new Event('visibilitychange'))
   })
   await page.getByRole('button',{name:'账户检测',exact:true}).click()
   await page.getByRole('button',{name:'暂停调度 2',exact:true}).click()
   assert.equal(await page.locator('tbody .guard-badge').count(),2)
+  await page.getByText('2 个账户已超过提醒时间，仍暂停调度').waitFor()
   await page.screenshot({path:resolve(shots,'protected-accounts.png'),animations:'disabled'})
   await page.locator('tbody .guard-badge').first().click()
   await page.getByRole('dialog',{name:'调度保护详情'}).waitFor()

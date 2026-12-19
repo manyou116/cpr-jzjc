@@ -1,7 +1,7 @@
 //! A lease is an exclusion, never a mutation of the host account. Expiry is
 //! checked on every selection, independently of reconciliation and history GC.
 use crate::{
-    domain::{Identity, Job},
+    domain::{Identity, Job, ProbeMode},
     host::{self, fault, now},
 };
 use gateway_plugin_sdk::{
@@ -21,6 +21,8 @@ use std::{
 };
 
 const HOUR: u64 = 3_600_000;
+// CPR requires a finite display timestamp. Only its published view uses this sentinel.
+const CPR_OPEN_END: u64 = 253_402_300_799_999;
 const SHARDS: usize = 32;
 const HISTORY_MS: u64 = 7 * 24 * HOUR;
 
@@ -36,6 +38,8 @@ pub struct Settings {
     pub interval_minutes: u32,
     pub concurrency: u32,
     pub early_release: bool,
+    pub require_recovery: bool,
+    pub recovery_mode: Option<ProbeMode>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -49,12 +53,17 @@ impl Default for Settings {
             interval_minutes: 60,
             concurrency: 2,
             early_release: true,
+            require_recovery: false,
+            recovery_mode: None,
         }
     }
 }
 impl Settings {
     pub fn validate(&self) -> Result<(), String> {
-        if !(1..=720).contains(&self.hours) || !(self.hours..=720).contains(&self.max_hours) {
+        if !(1..=720).contains(&self.hours)
+            || !(1..=720).contains(&self.max_hours)
+            || (!self.require_recovery && self.max_hours < self.hours)
+        {
             return Err("暂停时间须为 1–720 小时，连续上限不得小于单次有效期".into());
         }
         if !(1..=43200).contains(&self.first_minutes)
@@ -63,7 +72,11 @@ impl Settings {
         {
             return Err("复检间隔须为 1–43200 分钟，并发数须为 1–16".into());
         }
-        if self.enabled && self.auto_check && self.first_minutes >= self.hours * 60 {
+        if self.enabled
+            && !self.require_recovery
+            && self.auto_check
+            && self.first_minutes >= self.hours * 60
+        {
             return Err("首次复检时间必须早于暂停到期时间".into());
         }
         Ok(())
@@ -93,12 +106,18 @@ impl Filter {
             .clone()?;
         Some(records.list(brief, detail, error.as_deref()))
     }
+    pub fn ready(&self) -> bool {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
     fn publish(&self, records: &Records) {
         let t = now();
         let next = records
             .iter()
             .filter(|(_, r)| r.active(t))
-            .map(|(id, r)| (id.clone(), r.paused_until))
+            .map(|(id, r)| (id.clone(), r.filter_until()))
             .collect();
         let old = self
             .snapshot
@@ -187,6 +206,8 @@ struct Event {
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
     pub first_paused_at: u64,
+    #[serde(default)]
+    pub require_recovery: bool,
     pub paused_until: u64,
     pub max_paused_until: u64,
     pub next_check_at: u64,
@@ -204,7 +225,14 @@ fn identity_hash(i: &Identity) -> String {
 }
 impl Lease {
     pub fn active(&self, t: u64) -> bool {
-        self.released_at.is_none() && t < self.paused_until
+        self.released_at.is_none() && t < self.filter_until()
+    }
+    fn filter_until(&self) -> u64 {
+        if self.require_recovery {
+            u64::MAX
+        } else {
+            self.paused_until
+        }
     }
     pub fn same_identity(&self, i: &Identity) -> bool {
         self.identity_hash == identity_hash(i)
@@ -219,11 +247,12 @@ impl Lease {
         });
     }
     fn ended_at(&self) -> u64 {
-        self.released_at.unwrap_or(self.paused_until)
+        self.released_at.unwrap_or_else(|| self.filter_until())
     }
     fn start(job: &Job, settings: &Settings, at: u64, identity: &Identity) -> Self {
         let mut r = Self {
             first_paused_at: at,
+            require_recovery: settings.require_recovery,
             paused_until: at + u64::from(settings.hours) * HOUR,
             max_paused_until: at + u64::from(settings.max_hours) * HOUR,
             next_check_at: at + u64::from(settings.first_minutes) * 60_000,
@@ -244,15 +273,20 @@ impl Lease {
         self.last_check_at = Some(at);
         self.recheck_count += 1;
         self.next_check_at = at + u64::from(settings.interval_minutes) * 60_000;
+        // A clean audio completion is a release signal only for an explicit audio recheck.
+        let passed = job.verdict == "no_match"
+            || (job.verdict == "audio_accepted"
+                && job.is_audio()
+                && settings.recovery_mode == Some(ProbeMode::Audio));
         let action = match (job.status.as_str(), job.verdict.as_str()) {
-            ("completed", "no_match") if settings.early_release => {
+            ("completed", _) if passed && (self.require_recovery || settings.early_release) => {
                 self.released_at = Some(at);
                 "recovered"
             }
-            ("completed", "no_match") => "healthy",
+            ("completed", _) if passed => "healthy",
             ("completed", "degraded") => {
                 let until = (at + u64::from(settings.hours) * HOUR).min(self.max_paused_until);
-                if settings.renew && until > self.paused_until {
+                if !self.require_recovery && settings.renew && until > self.paused_until {
                     self.paused_until = until;
                     self.renew_count += 1;
                     "renewed"
@@ -274,7 +308,7 @@ impl Records {
     fn list(&self, brief: bool, detail: &str, error: Option<&str>) -> Value {
         let row = |(id, r): (&str, &Lease)| {
             if brief {
-                return json!({"accountId":id,"pausedUntil":r.paused_until,"releasedAt":r.released_at,"lastJobId":r.last_job_id,"events":r.events.last().into_iter().collect::<Vec<_>>()});
+                return json!({"accountId":id,"requireRecovery":r.require_recovery,"maxPausedUntil":r.max_paused_until,"pausedUntil":r.paused_until,"releasedAt":r.released_at,"lastJobId":r.last_job_id,"events":r.events.last().into_iter().collect::<Vec<_>>()});
             }
             let mut value = serde_json::to_value(r).unwrap();
             value.as_object_mut().unwrap().remove("identityHash");
@@ -345,9 +379,9 @@ impl Protection {
             .map(|(id, lease)| {
                 json!({
                     "account_id": id,
-                    "reason": "确认降智，临时暂停调度",
+                    "reason": if lease.require_recovery { "确认降智，等待通过复检或手动解除" } else { "确认降智，临时暂停调度" },
                     "started_at_ms": lease.first_paused_at,
-                    "until_ms": lease.paused_until,
+                    "until_ms": lease.filter_until().min(CPR_OPEN_END),
                 })
             })
             .collect();
@@ -369,7 +403,11 @@ impl Protection {
         }
     }
 
-    pub async fn load(&mut self, h: &HostClient) -> Result<(), PluginFault> {
+    pub async fn load(
+        &mut self,
+        h: &HostClient,
+        promote_at: Option<u64>,
+    ) -> Result<(), PluginFault> {
         let mut data = Records::default();
         let mut versions = [None; SHARDS];
         for (n, version) in versions.iter_mut().enumerate() {
@@ -391,8 +429,32 @@ impl Protection {
             .any(|(_, lease)| lease.active(t));
         self.records = data;
         self.versions = versions;
+        self.publish(promote_at);
+        Ok(())
+    }
+    // Publish all eligible accounts together before writing any migration shard.
+    fn publish(&mut self, promote_at: Option<u64>) {
+        if let Some(at) = promote_at {
+            for page in &mut self.records.0 {
+                for lease in Arc::make_mut(page).values_mut().filter(|r| r.active(at)) {
+                    lease.require_recovery = true;
+                }
+            }
+            self.display_dirty = true;
+        }
         self.filter.update_view(&self.records, &self.error);
         self.filter.publish(&self.records);
+    }
+    pub async fn promote(&mut self, h: &HostClient, at: u64) -> Result<(), PluginFault> {
+        self.publish(Some(at));
+        for n in 0..SHARDS {
+            if self.records.0[n]
+                .values()
+                .any(|r| r.require_recovery && r.active(at))
+            {
+                self.commit(h, n, vec![]).await?;
+            }
+        }
         Ok(())
     }
     async fn commit(
@@ -416,7 +478,7 @@ impl Protection {
         let t = now();
         let mut changes: Vec<_> = updates
             .iter()
-            .map(|(id, r)| (id.clone(), r.active(t).then_some(r.paused_until)))
+            .map(|(id, r)| (id.clone(), r.active(t).then_some(r.filter_until())))
             .collect();
         page.extend(updates);
         page.retain(|id, r| {
@@ -429,7 +491,7 @@ impl Protection {
         let version = host::state_put(h, "protection", &key(n), &page, self.versions[n]).await?;
         self.display_dirty |= changes
             .iter()
-            .any(|(id, until)| self.active(id).map(|lease| lease.paused_until) != *until);
+            .any(|(id, until)| self.active(id).map(Lease::filter_until) != *until);
         self.versions[n] = Some(version);
         self.records.0[n] = Arc::new(page);
         Ok(changes)
@@ -446,7 +508,7 @@ impl Protection {
         let mut pages: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for id in ids {
             if let Some(mut r) = self.active(id).filter(|r| r.next_check_at <= at).cloned() {
-                r.next_check_at = next.min(r.paused_until);
+                r.next_check_at = next.min(r.filter_until());
                 pages
                     .entry(bucket(id))
                     .or_default()
