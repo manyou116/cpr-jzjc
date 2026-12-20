@@ -67,6 +67,7 @@ fn registration() -> ManagementRegistration {
         ("GET", "api/progress"),
         ("GET", "api/report"),
         ("GET", "api/timeline"),
+        ("GET", "api/trends"),
         ("POST", "api/config"),
         ("POST", "api/config/preview"),
         ("POST", "api/submit"),
@@ -503,6 +504,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     && progress.archived(&query("id"))
                 {
                     archived_report(&call.host, &query("id")).await
+                } else if method == "GET" && call.request.path == "api/trends" {
+                    timeline::trends(&call.host, &query("ids")).await
                 } else if method == "GET" && call.request.path == "api/groups" {
                     host::groups(&call.host)
                         .await

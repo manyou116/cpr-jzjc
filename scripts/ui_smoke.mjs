@@ -51,6 +51,7 @@ try {
       }
       else if(input.path==='api/progress'){const revision='ui:'+f.revision,changed=new URLSearchParams(input.query).get('since')!==revision;result={revision,changed,dispatchReady:f.dispatchReady,jobs:changed?b.jobs:null,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}}
       else if(input.path==='api/jobs')result={jobs:b.jobs,banks:b.banks,nextDue:b.nextDue,scheduleError:null,errorTrigger:b.errorTrigger}
+      else if(input.path==='api/trends')result={trends:f.trends||{}}
       else if(input.path==='api/timeline')result={rows:f.timeline||[]}
       else if(input.path==='api/report')result=f.reports?.[new URLSearchParams(input.query).get('id')] ?? f.report
       else if(input.path==='api/models')result={models:['gpt-6.1-sol','gpt-5.6-luna']}
@@ -880,6 +881,18 @@ try {
   await page.screenshot({path:resolve(shots,'timeline-100.png'),animations:'disabled'})
   await archived.getByRole('button',{name:'返回当前报告'}).click()
   await archived.getByText('检测结论',{exact:true}).waitFor()
+  await page.goto('http://plugin.test/')
+  await page.getByLabel('选择 user@example.com',{exact:true}).waitFor()
+  await page.evaluate(()=>{
+    const f=window.__fixture,b=f.bootstrap,base=b.jobs[0],now=Date.now()-1000
+    const rows=Array.from({length:20},(_,i)=>({...base,id:'trend-'+i,summaryOnly:i>=3,createdAt:now-i*60000-500,finishedAt:now-i*60000,verdict:i%4===1?'degraded':'no_match',message:'记录 '+i}))
+    f.timeline=rows;f.trends={[base.accountId]:rows.slice(3,13)};b.jobs=rows.slice(0,3);f.revision++;document.dispatchEvent(new Event('visibilitychange'))
+  })
+  const trail=page.locator('tbody tr').filter({hasText:'user@example.com'}).first().locator('.track-mini button')
+  await trail.nth(9).waitFor();assert.equal(await trail.count(),10)
+  await trail.first().click()
+  await page.getByRole('dialog',{name:'账户检测历史'}).getByText('记录 9',{exact:true}).waitFor()
+  await page.keyboard.press('Escape')
   // A single saved mode applies to the queue. Reports use the job snapshot.
   await page.goto('http://plugin.test/')
   await page.getByRole('button',{name:'参数配置',exact:true}).click()

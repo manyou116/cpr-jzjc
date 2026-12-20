@@ -185,9 +185,11 @@ const archiveRows = shallowRef<Job[]>([])
 const archiveError = ref('')
 const archiveOnly = ref(false)
 const archiveName = ref('')
-async function openHistory(a:Account) {
+const archiveFocus=ref<string>()
+async function openHistory(a:Account, focus?:string) {
   await action(async()=>{
     archiveRows.value=(await api.timeline(a.id)).rows
+    archiveFocus.value=focus
     archiveName.value=a.email || a.name
     archiveOnly.value=true
   })
@@ -263,6 +265,36 @@ const sortedAccounts = computed(() => {
     .map(item => item.row)
 })
 const visible = computed(() => sortedAccounts.value.slice((page.value-1)*pageSize.value,page.value*pageSize.value))
+// A prune changes the oldest retained job ID, not every progress update.
+const trends=shallowRef(new Map<string,{oldest:string; rows:Job[]}>())
+const visibleTails=computed(()=>tab.value==='accounts' ? visible.value.flatMap(a=>{
+  const jobs=byAccount.value.get(a.id)
+  return jobs?.length && jobs.length<10 ? [[a.id,jobs[jobs.length-1].id]] : []
+}) : [])
+watch(()=>JSON.stringify(visibleTails.value),(_,__,invalidate)=>{
+  let cancelled=false
+  const task=setTimeout(async()=>{
+    const missing=visibleTails.value.filter(([id,key])=>trends.value.get(id)?.oldest!==key)
+    for(let i=0;i<missing.length && !cancelled;i+=20){
+      const batch=missing.slice(i,i+20)
+      try {
+        const {trends:data}=await api.trends(batch.map(([id])=>id))
+        if(cancelled || disposed) return
+        const next=new Map(trends.value)
+        for(const [id,oldest] of batch) next.set(id,{oldest,rows:data[id]??[]})
+        trends.value=next
+      } catch { return } // Live results remain available if archive storage is offline.
+    }
+  },100)
+  invalidate(()=>{cancelled=true;clearTimeout(task)})
+},{immediate:true})
+function trendRows(id:string){
+  const current=byAccount.value.get(id)??[], tail=trends.value.get(id)
+  if(!tail || tail.oldest!==current.at(-1)?.id) return current
+  const seen=new Set(current.map(j=>j.id))
+  return [...current,...tail.rows.filter(j=>!seen.has(j.id))].sort((a,b)=>b.createdAt-a.createdAt).slice(0,Math.min(10,config.value?.retentionPerAccount??100))
+}
+
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id) && canSelect(a)))
 const probeIds = computed(() => chosen.value.filter(onSchedule).map(a=>a.id))
@@ -837,7 +869,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
                 <span v-else-if="jobOf(row)!.probeMode==='candy'" class="cand-inline tabular">{{ candyLabel(jobOf(row)!) }}</span>
                 <span v-else-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
-              <AccountTimeline compact :rows="byAccount.get(row.id) ?? []" :busy="busy" @open="openReport" />
+              <AccountTimeline compact :rows="trendRows(row.id)" :busy="busy" @open="openReport" @summary="id=>openHistory(row,id)" />
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
             </div>
             <span v-else class="cell-empty">尚未检测</span>
@@ -1031,7 +1063,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
 
     <ZDialog v-model="archiveOnly" title="账户检测历史" width="54rem">
       <p class="help">{{ archiveName }}</p>
-      <AccountTimeline v-if="archiveRows.length" :rows="archiveRows" :busy="busy" @open="openReport" />
+      <AccountTimeline v-if="archiveRows.length" :rows="archiveRows" :focus="archiveFocus" :busy="busy" @open="openReport" />
       <p v-else class="help">暂无保留的检测记录</p>
     </ZDialog>
     <ZDialog v-model="reportOpen" title="检测报告" width="60rem">

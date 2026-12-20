@@ -121,6 +121,45 @@ pub async fn read(
     Ok(rows)
 }
 
+// Read only the visible page's archived tail, without locking the queue manager.
+pub async fn trends(h: &HostClient, ids: &str) -> Result<Value, PluginFault> {
+    let accounts: Vec<String> = serde_json::from_str(ids).map_err(|_| fault("账户列表无效"))?;
+    if accounts.is_empty()
+        || accounts.len() > 20
+        || accounts.iter().any(|a| a.is_empty() || a.len() > 128)
+    {
+        return Err(fault("趋势查询每批最多 20 个账户"));
+    }
+    let mut result = serde_json::Map::new();
+    for account in accounts {
+        let (mut rows, _) = load(h, &banks::hash(account.as_bytes())).await?;
+        rows.truncate(10);
+        for row in &mut rows {
+            if let Some(fields) = row.as_object_mut() {
+                fields.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "id" | "createdAt"
+                            | "finishedAt"
+                            | "source"
+                            | "probeMode"
+                            | "status"
+                            | "verdict"
+                            | "requestMs"
+                            | "summaryOnly"
+                            | "cachedAt"
+                            | "prediction"
+                            | "probability"
+                            | "answer"
+                    )
+                });
+            }
+        }
+        result.insert(account, Value::Array(rows));
+    }
+    Ok(json!({"trends":result}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

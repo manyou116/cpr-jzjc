@@ -755,7 +755,9 @@ class Integration(unittest.TestCase):
         for status in ['completed','queued','running']:
             record=copy.deepcopy(state[('jobs',identity)])
             job=record['value']
-            job.update(id=status,status=status,bankHash=None,bankCommit=None)
+            # Keep all three legacy snapshots in the same account's full-report window.
+            # The reference fingerprint belongs to a separate account, not a fourth report.
+            job.update(id=status,accountId='legacy-account',status=status,bankHash=None,bankCommit=None)
             job['config'].update(detectionMode='effort_injection',reasoningEffort='disabled')
             job['rounds'][0]['score']=None
             if status=='completed':
@@ -1414,6 +1416,11 @@ class Integration(unittest.TestCase):
         self.assertEqual([r['createdAt'] for r in rows],list(range(105,5,-1)))
         self.assertEqual(sum(bool(r.get('summaryOnly')) for r in rows),97)
         self.assertEqual(h.request('api/timeline?accountId=other')['rows'],[])
+        from urllib.parse import urlencode
+        trends=h.request('api/trends?'+urlencode({'ids':json.dumps(['acct-test','other'])}))['trends']
+        self.assertEqual([r['createdAt'] for r in trends['acct-test']],list(range(102,92,-1)))
+        self.assertEqual(trends['other'],[]);self.assertNotIn('message',trends['acct-test'][0])
+        h.request('api/trends?'+urlencode({'ids':json.dumps(['acct-test']*21)}),ok=False)
         h.request('api/report?id=j-time-6',ok=False);h.request('api/report?id=j-time-105')
         self.fast_submit('newest');h.tick(2);rows=h.request(path)['rows']
         self.assertEqual((len(rows),rows[-1]['createdAt']),(100,7))
@@ -1523,10 +1530,14 @@ class Integration(unittest.TestCase):
         self.host=Host(state=state);self.addCleanup(self.host.close)
         self.assertEqual(len(self.host.request('api/bootstrap')['jobs']),501)
         submitted=self.host.request('api/submit',{'accountIds':['acct-test'],'requestId':'after-500-history'})['submitted'][0]
-        # Default keeps the latest 10 per account: the original job plus 9 newest history records, then the new one.
+        # The active submission is separate from the 100 completed checks: 3 full + 97 compact.
         self.assertNotIn(('jobs',old),self.host.state);self.assertIn(('jobs',newest),self.host.state)
         self.host.request('api/report?id='+old,ok=False)
-        jobs=self.host.request('api/jobs')['jobs'];self.assertIn(submitted,[j['id'] for j in jobs]);self.assertEqual(len(jobs),11)
+        jobs=self.host.request('api/jobs')['jobs']
+        self.assertCountEqual([j['id'] for j in jobs],[submitted,identity,*ids[-2:]])
+        rows=self.host.request('api/timeline?accountId=acct-test')['rows']
+        self.assertEqual([r['id'] for r in rows],[identity,*reversed(ids[-99:])])
+        self.assertEqual([bool(r.get('summaryOnly')) for r in rows],[False]*3+[True]*97)
 
     def test_large_history_management_responses_stay_within_host_limit(self):
         self.config(lowConfidencePercent=0,degradedPercent=100)

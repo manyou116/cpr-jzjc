@@ -6,11 +6,11 @@ import { protectionActions } from '../protection'
 import type { Job } from '../types'
 
 // Ordered newest first. Use only the loaded summary index, never fetch a report per row.
-const props = defineProps<{ rows: Job[]; current?: string; busy: boolean; compact?: boolean }>()
-const emit = defineEmits<{ open: [id: string]; preview: [active:boolean] }>()
+const props = defineProps<{ rows: Job[]; current?: string; focus?:string; busy: boolean; compact?: boolean }>()
+const emit = defineEmits<{ open: [id: string]; summary:[id:string]; preview: [active:boolean] }>()
 const expanded = ref(false)
 const recent = computed(() => props.rows.slice(0,10).reverse())
-const selectedSummary=ref<Job>()
+const selectedSummary=ref<Job | undefined>(props.rows.find(j=>j.summaryOnly && j.id===props.focus))
 const selectedId=computed(()=>selectedSummary.value?.id ?? props.current)
 const index = computed(() => props.rows.findIndex(j=>j.id===selectedId.value))
 const visible = computed(() => {
@@ -49,6 +49,7 @@ const duration=(j:Job)=>j.requestMs==null || j.cachedAt ? '—' : j.requestMs<10
 const hint=(j:Job)=>[date(timestamp(j)),source(j),verdict(result(j)),evidence(j),duration(j)].filter(x=>x!=='—').join(' · ')
 function select(j?:Job){
   if(!j || props.busy) return
+  if(props.compact && j.summaryOnly){emit('summary',j.id); return}
   selectedSummary.value=j.summaryOnly ? j : undefined
   emit('preview',!!j.summaryOnly)
   if(!j.summaryOnly && j.id!==props.current) emit('open',j.id)
