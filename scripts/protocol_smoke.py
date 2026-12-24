@@ -2229,6 +2229,34 @@ class Integration(unittest.TestCase):
         self.assertEqual({j['source'] for j in jobs},{'schedule','error_code'})
         self.assertTrue(all(j['probeMode']=='audio' and j['verdict']=='no_match' for j in jobs))
 
+    def test_audio_fingerprint(self):
+        h=self.host
+        models=[m['id'] for m in json.loads(h.bank)['models']]
+        self.config(probeMode='audio_fingerprint',requestModel='gpt-6.1-sol',fastMode=True,timeoutSeconds=10,
+                    degradedModels=models,lowConfidencePercent=0,degradedPercent=0,confirmationRounds=2,challengesPerRound=1)
+        key=self.submit();h.tick()
+        self.assertGreaterEqual(len(h.executions),2)
+        h.tick(4)
+        r=h.request('api/report?id='+key)
+        self.assertEqual([b['model'] for _,b in h.executions],['gpt-6.3-astra','gpt-6.1-sol','gpt-6.1-sol'])
+        self.assertEqual(h.executions[0][1]['input'][0]['content'][1]['type'],'input_audio')
+        self.assertEqual((r['verdict'],len(r['rounds']),len(r['attempts'])),('degraded',2,3))
+        self.assertTrue(all(x['score'] for x in r['rounds']))
+
+    def test_audio_fingerprint_stops(self):
+        h=self.host;original=h.callback
+        self.config(probeMode='audio_fingerprint',failureRetries=4,confirmationRounds=3,autoDisable=True,requestRejectedAction='disable')
+        def callback(method,p,body):
+            if method=='host.model.stream_read':
+                return model_events({'type':'error','status':400,'code':'invalid_value','param':mode,'message':'Audio input is not supported by this model.'},end=True)
+            return original(method,p,body)
+        h.callback=callback
+        for mode,verdict in [('other','inconclusive'),('input','degraded')]:
+            key=self.fast_submit(mode);h.tick(2)
+            r=h.request('api/report?id='+key)
+            self.assertEqual((r['verdict'],len(r['attempts'])),(verdict,1))
+            self.assertEqual(h.disable_calls,int(mode=='input'))
+
     def test_global_audio_actions(self):
         self.config(probeMode='audio',confirmationRounds=5,failureRetries=8,protection={'enabled':True,'requireRecovery':True})
         h=self.host;original=h.callback

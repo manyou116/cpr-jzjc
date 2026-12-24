@@ -3,7 +3,7 @@
   "publisher": "personal",
   "name": "modeltrace-health",
   "displayName": "账号降智检测",
-  "version": "2.1.45",
+  "version": "2.1.46",
   "description": "模型指纹检测、糖果题快检、自动复测与限时调度保护",
   "license": "MIT",
   "engines": { "codex-proxy-rs": ">=3.54.0" },

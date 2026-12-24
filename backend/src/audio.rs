@@ -85,6 +85,18 @@ pub fn record(job: &mut Job, outcome: ProbeOutcome) -> Option<&'static str> {
         error: (status == "failed").then(|| message.into()),
         diagnostics: Some(outcome.diagnostics),
     });
+    if status == "completed" && job.config.probe_mode == crate::domain::ProbeMode::AudioFingerprint
+    {
+        if verdict == "degraded" {
+            return Some(verdict);
+        }
+        job.pending_outcome = None;
+        job.challenges.clear();
+        job.round_attempts = 0;
+        job.next_at = 0;
+        job.message = "音频预检通过，开始指纹检测".into();
+        return None;
+    }
     if status == "completed" && job.global_audio {
         return Some(if verdict == "audio_accepted" {
             "no_match"

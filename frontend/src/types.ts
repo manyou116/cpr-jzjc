@@ -12,7 +12,7 @@ export interface Protection {
   recheckCount: number; renewCount: number; lastJobId: string; events: { at: number; action: string }[]
 }
 export interface FilterStatus { ready: boolean; lastCall: number; filtered: number; serverTime: number; revision: number }
-export type ProbeMode = 'fingerprint' | 'candy' | 'audio'
+export type ProbeMode = 'fingerprint' | 'candy' | 'audio' | 'audio_fingerprint'
 export interface Config {
   probeMode: ProbeMode
   fastMode: boolean

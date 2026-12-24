@@ -144,6 +144,18 @@ const targetOptions = computed(() => [{ value: '', label: '不使用（隐藏移
 const normalOptions = computed(() => [{ value: '', label: '不使用（隐藏移回正常按钮）' }, ...groupChoices.value])
 const probeOptions = [{ value: 'fingerprint', label: '模型指纹检测' }, { value: 'candy', label: '糖果题快检' }, { value:'audio', label:'音频快检' }]
 const recoveryOptions = [{value:'',label:'跟随常规检测'}, ...probeOptions]
+// Keep the saved task format compatible while presenting only three detection methods.
+function displayMode(mode: Config['probeMode'] | null | undefined) {
+  return mode === 'audio_fingerprint' ? 'fingerprint' : mode ?? ''
+}
+const audioPrecheck = computed({
+  get: () => cfg.value.probeMode === 'audio_fingerprint',
+  set: (enabled: boolean) => { cfg.value.probeMode = enabled ? 'audio_fingerprint' : 'fingerprint' },
+})
+const recoveryPrecheck = computed({
+  get: () => cfg.value.protection.recoveryMode === 'audio_fingerprint',
+  set: (enabled: boolean) => { cfg.value.protection.recoveryMode = enabled ? 'audio_fingerprint' : 'fingerprint' },
+})
 const audio = computed(() => cfg.value.probeMode === 'audio')
 const candy = computed(() => cfg.value.probeMode === 'candy')
 const shownRequests = computed(() => audio.value ? requestNumbers.filter(f => ['timeoutSeconds','maxConcurrency'].includes(f.key)) : candy.value ? requestNumbers.filter(f => f.key !== 'challengesPerRound') : requestNumbers)
@@ -303,10 +315,16 @@ function save() {
         <div class="field span-all">
           <div class="field-row">
             <span class="field-label" :id="id('probe-mode')">检测方式</span>
-            <ZSegmented v-model="cfg.probeMode" :options="probeOptions" :aria-labelledby="id('probe-mode')" aria-label="检测方式" />
+            <ZSegmented :model-value="displayMode(cfg.probeMode)" @update:model-value="v => { if (v !== displayMode(cfg.probeMode)) cfg.probeMode = v as Config['probeMode'] }" :options="probeOptions" :aria-labelledby="id('probe-mode')" aria-label="检测方式" />
           </div>
           <span v-if="audio" class="help">手动、定时和日志触发均使用音频快检。每个账户只请求一次，不重试、不做指纹复核。确认降智后执行已配置的处理。</span>
           <span v-if="candy" class="help">每轮只问一道糖果题，不调用指纹检测。回答 <b>21</b> 即通过；连续答错 <b>{{ cfg.confirmationRounds }}</b> 轮才确认降智。可在「判定与复测」调整轮数。</span>
+        </div>
+        <div v-if="displayMode(cfg.probeMode) === 'fingerprint'" class="field span-all">
+          <div class="field-row">
+            <ZSwitch v-model="audioPrecheck" label="音频预检" />
+          </div>
+          <span class="help">开启后，每个账户先用 gpt-6.3-astra 做一次音频预检。通过后立即检测指纹；明确不支持音频则直接判降智，其他异常记为无法判断。关闭后直接检测指纹。</span>
         </div>
         <div class="field span-all">
           <div class="field-row">
@@ -429,7 +447,9 @@ function save() {
           </div>
           <div class="field">
             <span class="field-label">恢复检测方式</span>
-            <ZSelect :model-value="cfg.protection.recoveryMode ?? ''" :options="recoveryOptions" aria-label="恢复检测方式" @update:model-value="v=>cfg.protection.recoveryMode=(v || null) as Config['protection']['recoveryMode']" />
+            <ZSelect :model-value="displayMode(cfg.protection.recoveryMode)" :options="recoveryOptions" aria-label="恢复检测方式" @update:model-value="v=>cfg.protection.recoveryMode=(v || null) as Config['protection']['recoveryMode']" />
+            <ZSwitch v-if="displayMode(cfg.protection.recoveryMode) === 'fingerprint'" v-model="recoveryPrecheck" label="复检时音频预检" />
+            <span v-if="(cfg.protection.recoveryMode ?? cfg.probeMode)==='audio_fingerprint'" class="help">音频预检通过后仍需指纹检测通过，才可解除暂停。</span>
             <span v-if="(cfg.protection.recoveryMode ?? cfg.probeMode)==='audio'" class="help text-warning">复检固定请求 gpt-6.3-astra。完整接受音频视为通过，可解除暂停，但不能证明模型身份。拒绝、超时和异常均不通过。</span>
           </div>
           <div v-if="cfg.protection.requireRecovery" class="field">

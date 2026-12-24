@@ -53,7 +53,7 @@ pub fn summary(j: &Job) -> Value {
         summary["cachedAt"] = json!(at);
         mark_legacy(&mut summary);
     }
-    if j.is_candy() || j.is_audio() {
+    if j.config.probe_mode != crate::domain::ProbeMode::Fingerprint {
         summary["probeMode"] = json!(j.config.probe_mode);
     }
     if j.is_candy() {

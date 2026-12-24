@@ -2126,7 +2126,11 @@ impl Runner<'_> {
                 self.last_job_source = Some(self.jobs[head].0.source.clone());
                 let result = async {
                     if self.jobs[head].0.pending_outcome.is_some() {
+                        let precheck = self.jobs[head].0.audio_probe();
                         self.validate_probe(host, head).await?;
+                        if precheck && self.jobs[head].0.active() {
+                            visited.remove(&head_id);
+                        }
                     }
                     self.score_ready(host, head).await
                 }
@@ -2352,8 +2356,15 @@ impl Runner<'_> {
                 if !self.jobs[index].0.active() {
                     continue;
                 }
+                let precheck = self.jobs[index].0.audio_probe();
                 match self.validate_probe(host, index).await {
                     Ok(true) => sampled.push(self.jobs[index].0.id.clone()),
+                    // A passed precheck is not a retry. Refill the slot with the
+                    // fingerprint request, still respecting the callback budget.
+                    Ok(false) if precheck && self.jobs[index].0.active() => {
+                        visited.remove(&id);
+                        candidates.push_front(id);
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         if !self.loaded {
@@ -2690,9 +2701,7 @@ impl Runner<'_> {
     /// Grades the stored sample of one job. Probes never run here: a job
     /// reaches this method only with a validated sample ready for scoring.
     async fn score_ready(&mut self, host: &HostClient, i: usize) -> Result<(), PluginFault> {
-        if self.jobs[i].0.config.probe_mode != ProbeMode::Fingerprint
-            || !self.jobs[i].0.round_ready()
-        {
+        if !self.jobs[i].0.config.probe_mode.uses_fingerprint() || !self.jobs[i].0.round_ready() {
             return Ok(());
         }
         // Scoring starts only when the callback still holds a safe share of
@@ -2866,18 +2875,17 @@ impl Manager {
             return Err(fault("暂停已解除、到期或版本已变化，不再复检"));
         }
         let job = &self.jobs[i].0;
-        if job.is_audio()
+        if job.audio_probe()
             && ((job.protection_generation.is_none()
                 && self.protection.active(&job.account_id).is_some())
-                || job.config.request_model != crate::audio::MODEL
+                || (job.is_audio() && job.config.request_model != crate::audio::MODEL)
                 || job.round_attempts != 0)
         {
             return Err(fault("音频快检资格已变化，停止本次请求"));
         }
         // For quick checks there is no detector IO between validation and dispatch.
         // Persist the challenge together with pending_probe before any model IO.
-        let compact =
-            self.control.config.fast_mode && job.config.probe_mode != ProbeMode::Fingerprint;
+        let compact = self.control.config.fast_mode && !job.config.probe_mode.uses_fingerprint();
         let queued = self.jobs[i].0.status == "queued";
         if queued {
             let ident = self.check_identity(host, i).await?;
@@ -2890,7 +2898,7 @@ impl Manager {
                 return Err(fault("账户身份已变化，停止自动恢复"));
             }
             self.jobs[i].0.identity = Some(ident);
-            if self.jobs[i].0.config.probe_mode == ProbeMode::Fingerprint {
+            if self.jobs[i].0.config.probe_mode.uses_fingerprint() {
                 let bank = self.active_bank();
                 self.jobs[i].0.bank_hash = Some(bank.hash);
                 self.jobs[i].0.bank_commit = Some(bank.commit);
@@ -2904,7 +2912,7 @@ impl Manager {
         if self.jobs[i].0.challenges.is_empty() {
             self.progress
                 .phase(&self.jobs[i].0.id, "preparing", json!({}));
-            if self.jobs[i].0.is_audio() {
+            if self.jobs[i].0.audio_probe() {
                 self.jobs[i].0.challenges = vec![Challenge {
                     id: crate::audio::ID.into(),
                     prompt: String::new(),
@@ -2947,8 +2955,14 @@ impl Manager {
         self.jobs[i].0.message = format!("第{}轮，正在检测", self.jobs[i].0.rounds.len() + 1);
         self.save_job(host, i).await?;
         self.progress.phase(&self.jobs[i].0.id,"requesting",json!({"round":self.jobs[i].0.rounds.len()+1,"attempt":self.jobs[i].0.round_attempts,"challenge":self.jobs[i].0.samples.len()+1,"challengeCount":self.jobs[i].0.challenges.len(),"expectedCount":challenge.expected_count}));
+        // Override only the outbound A1 request, never the persisted fingerprint settings.
+        let mut job = self.jobs[i].0.clone();
+        if job.audio_probe() {
+            job.config.probe_mode = ProbeMode::Audio;
+            job.config.request_model = crate::audio::MODEL.into();
+        }
         Ok(Some(ProbeTask {
-            job: self.jobs[i].0.clone(),
+            job,
             prompt: challenge.prompt,
             host: host.clone(),
             deadline: self.deadline.map(|d| d.checked_sub(reserve).unwrap_or(d)),
@@ -3037,7 +3051,7 @@ impl Manager {
         }
         let j = &self.jobs[i].0;
         if outcome.attempt != j.round_attempts
-            || j.is_audio() != (outcome.challenge_id == crate::audio::ID)
+            || j.audio_probe() != (outcome.challenge_id == crate::audio::ID)
             || j.is_candy() != (outcome.challenge_id == crate::engine::CANDY_ID)
             || j.challenges.get(j.samples.len()).is_none_or(|c| {
                 c.id != outcome.challenge_id || c.expected_count != outcome.expected_count
@@ -3045,8 +3059,10 @@ impl Manager {
         {
             return Err(fault("探针回执与任务轮次不一致"));
         }
-        if j.is_audio() {
-            if j.global_audio && outcome.diagnostics.kind != crate::audio::UNSUPPORTED {
+        if j.audio_probe() {
+            if (j.global_audio || !j.is_audio())
+                && outcome.diagnostics.kind != crate::audio::UNSUPPORTED
+            {
                 let cfg = self.control.config.clone();
                 self.dispatch
                     .observe(&cfg, &outcome.diagnostics, outcome.error.is_none(), now());

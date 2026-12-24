@@ -471,6 +471,7 @@ function retryWait(ms: number) {
   return minutes ? `${minutes} 分钟${remainder ? ` ${remainder} 秒` : ''}` : `${seconds} 秒`
 }
 
+const hybridReport = computed(() => report.value?.config.probeMode === 'audio_fingerprint')
 const audioReport = computed(() => report.value?.config.probeMode === 'audio')
 const candyReport = computed(() => report.value?.config.probeMode === 'candy')
 const candyLabel = (job: Job) => job.answer == null ? '糖果题快检' : `糖果题快检 · 回答 ${job.answer}`
@@ -497,7 +498,7 @@ const snapshot = computed(() => {
   if (!r || !c) return []
   if(audioReport.value) return [['检测方式','音频快检'],['请求模型',c.requestModel],['音频样本','A1 · 440 Hz · 0.5 秒 · WAV'],['失败后重试','0 次'],['自动处理',r.source==='recovery' ? '恢复复检' : r.globalAudio ? '按降智处理设置' : '关闭']] as [string,string][]
   const common = [
-    ['检测方式', candyReport.value ? '糖果题快检' : '模型指纹检测'],
+    ['检测方式', hybridReport.value ? '模型指纹检测（含音频预检）' : candyReport.value ? '糖果题快检' : '模型指纹检测'],
     ['请求模型', c.requestModel], ['推理强度', c.reasoningEffort || '默认'], ['温度', c.temperature ?? '默认'], ['最大输出', `${c.maxOutputTokens} tokens`],
     ['失败后重试', `${retriesFor(c)} 次`], ['连续确认轮数', `${c.confirmationRounds} 轮`], ['单次请求超时', c.timeoutSeconds ? `${c.timeoutSeconds} 秒` : '宿主预算'],
   ] as [string, string | number][]
@@ -509,7 +510,7 @@ const snapshot = computed(() => {
   ] as [string, string | number][]
 })
 const recoveryMode = computed(()=>config.value?.protection?.recoveryMode ?? config.value?.probeMode)
-const recoveryLabel = computed(()=>recoveryMode.value==='audio' ? '音频快检' : recoveryMode.value==='candy' ? '糖果题快检' : '模型指纹检测')
+const recoveryLabel = computed(()=>recoveryMode.value==='audio_fingerprint' ? '模型指纹检测（含音频预检）' : recoveryMode.value==='audio' ? '音频快检' : recoveryMode.value==='candy' ? '糖果题快检' : '模型指纹检测')
 const recoveryCount = computed(()=>confirmIds.value.filter(paused).length)
 const allRecovery = computed(()=>onlyRecovery.value || (!!confirmIds.value.length && recoveryCount.value===confirmIds.value.length))
 const confirmAccounts = computed(() => confirmIds.value.map(id => accountById.value.get(id)).map(a => a ? a.email || a.name : ''))
@@ -1039,6 +1040,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
         <template v-else>
           <ul class="dlg-notes">
             <li v-if="recoveryCount">{{ recoveryCount }} 个暂停账户按「{{ recoveryLabel }}」复检。<template v-if="recoveryMode==='audio'">每个账户仅请求一次 gpt-6.3-astra，完整接受音频视为复检通过。</template></li>
+            <li v-if="(allRecovery ? recoveryMode : config?.probeMode)==='audio_fingerprint'">已开启音频预检：先请求一次 gpt-6.3-astra，完整接受音频后立即检测指纹。明确不支持音频直接判降智，其他异常无法判断。</li>
             <li v-if="(allRecovery ? recoveryMode : config?.probeMode)==='audio'">音频快检只发一次请求，不重试。完整接受音频视为通过，明确不支持音频判为降智，其他异常无法判断。</li>
             <li v-else-if="(allRecovery ? recoveryMode : config?.probeMode)==='candy'">糖果题快检 · 每轮 1 题，回答 21 通过，连续答错 {{ config?.confirmationRounds }} 轮确认降智。非数字或请求失败最多重试 {{ retriesFor(config) }} 次。</li>
             <li v-else>每轮 {{ config?.challengesPerRound ?? 1 }} 个挑战，每个挑战失败后最多重试 {{ retriesFor(config) }} 次。</li>
@@ -1103,6 +1105,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <div><dt>请求模型</dt><dd class="mono" :title="report.config.requestModel">{{ report.config.requestModel }}</dd></div>
             <div><dt>检测轮次</dt><dd class="tabular">{{ report.rounds.length }} 轮</dd></div>
             <div><dt>采样尝试</dt><dd class="tabular">{{ report.attempts.length }} 次</dd></div>
+            <div v-if="hybridReport"><dt>音频预检 · A1</dt><dd>{{ !report.attempts.length ? '暂无结果' : report.attempts[0]?.diagnostics?.kind==='audio_unsupported' ? '不支持音频' : report.attempts[0]?.error ? '无法判断' : '已通过' }}</dd></div>
             <div v-if="audioReport"><dt>检测方式</dt><dd>音频快检 · A1</dd></div>
             <div v-else-if="candyReport"><dt>检测方式</dt><dd>糖果题快检</dd></div>
             <div v-else><dt>指纹库</dt><dd class="mono" :title="report.bankHash || undefined">{{ report.bankCommit?.slice(0,12) || '—' }}</dd></div>
@@ -1190,7 +1193,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
               <li v-for="(a,i) in report.attempts" :key="i" class="attempt" :class="{ failed: !!a.error }">
                 <span class="attempt-icon"><CircleAlert v-if="a.error" :size="15" /><CircleCheck v-else :size="15" /></span>
                 <div class="attempt-main">
-                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (audioReport ? (report.verdict==='degraded' ? '上游不支持音频输入' : '音频已接受') : candyReport ? '已收到数字回答' : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
+                  <div class="attempt-line"><span class="attempt-result">{{ a.error || (hybridReport && i===0 ? (a.diagnostics?.kind==='audio_unsupported' ? '音频预检：不支持音频' : '音频预检通过') : audioReport ? (report.verdict==='degraded' ? '上游不支持音频输入' : '音频已接受') : candyReport ? '已收到数字回答' : report.config.reasoningEffort === 'disabled' ? '旧版请求记录' : a.diagnostics?.partial ? '已接纳部分结果（样本校验通过）' : '有效样本') }}</span><time class="tabular">{{ date(a.at) }}</time></div>
                   <div v-if="a.diagnostics?.failure" class="attempt-meta">
                     <span v-if="a.diagnostics.failure.classification">失败分类 · <code>{{ a.diagnostics.failure.classification }}</code></span>
                     <span v-if="a.diagnostics.failure.code">错误码 · <code>{{ a.diagnostics.failure.code }}</code></span>

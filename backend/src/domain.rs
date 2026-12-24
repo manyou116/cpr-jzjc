@@ -98,6 +98,13 @@ pub enum ProbeMode {
     Fingerprint,
     Candy,
     Audio,
+    AudioFingerprint,
+}
+
+impl ProbeMode {
+    pub fn uses_fingerprint(self) -> bool {
+        matches!(self, Self::Fingerprint | Self::AudioFingerprint)
+    }
 }
 
 /// How a scored round is judged degraded.
@@ -327,8 +334,11 @@ impl Config {
         if !(1..=16).contains(&self.max_concurrency) {
             return Err("并行检测数须为1至16".into());
         }
-        let fingerprint = self.probe_mode == ProbeMode::Fingerprint
-            || self.protection.recovery_mode == Some(ProbeMode::Fingerprint);
+        let fingerprint = self.probe_mode.uses_fingerprint()
+            || self
+                .protection
+                .recovery_mode
+                .is_some_and(ProbeMode::uses_fingerprint);
         if (fingerprint
             && self.degrade_rule == DegradeRule::DegradedModel
             && self.degraded_models.is_empty())
@@ -779,9 +789,18 @@ impl Job {
     pub fn is_audio(&self) -> bool {
         self.config.probe_mode == ProbeMode::Audio
     }
+    // The precheck receipt and challenge reset are persisted together. Later
+    // fingerprint rounds retain attempts, so they never repeat the precheck.
+    pub fn audio_probe(&self) -> bool {
+        self.is_audio()
+            || (self.config.probe_mode == ProbeMode::AudioFingerprint && self.attempts.is_empty())
+    }
     pub fn can_disable(&self) -> bool {
         if self.is_audio() {
             return self.global_audio && self.config.auto_disable && self.verdict == "degraded";
+        }
+        if self.config.probe_mode == ProbeMode::AudioFingerprint && self.attempts.len() == 1 {
+            return self.config.auto_disable && self.verdict == "degraded";
         }
         self.verdict == "degraded"
             || (!self.is_candy()
