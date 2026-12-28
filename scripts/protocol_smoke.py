@@ -281,7 +281,11 @@ class Host:
             return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
         if method=='host.http.body_read':
             chunks=self.streams[p['handle']]
-            return ({'eof':False,'trailers':None},chunks.pop(0)) if chunks else ({'eof':True,'trailers':None},b'')
+            if not chunks:return {'eof':True,'trailers':None},b''
+            chunk=chunks.pop(0)
+            limit=p['maximum_bytes']
+            if len(chunk)>limit:chunks.insert(0,chunk[limit:])
+            return {'eof':False,'trailers':None},chunk[:limit]
         if method=='host.http.body_close':return {},b''
         if method=='host.model.execute_stream':
             self.executions.append((p,json.loads(body)))
@@ -2738,7 +2742,12 @@ class Integration(unittest.TestCase):
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit();original=self.host.callback;workers=set()
         def callback(method,p,body):
-            workers.update(Path(f'/proc/{self.host.process.pid}/task/{self.host.process.pid}/children').read_text().split())
+            pid=self.host.process.pid
+            if sys.platform=='darwin':
+                rows=subprocess.check_output(['ps','-axo','ppid=,pid='],text=True).splitlines()
+                workers.update(child for parent,child in map(str.split,rows) if int(parent)==pid)
+            else:
+                workers.update(Path(f'/proc/{pid}/task/{pid}/children').read_text().split())
             if method=='host.model.stream_read':
                 return model_events({'type':'response.completed','response':{'output':[{'content':[{'type':'output_text','text':'1,2,3'}]}]}},end=True)
             return original(method,p,body)
