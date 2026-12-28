@@ -9,15 +9,15 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LINES = ('3.66.0', '3.66.1', '3.67.0')
+LINES = ('3.70.1',)
 
 
 def requirement(line):
     # Rust semver accepts prereleases only for an explicitly named major.minor.patch.
     if not re.fullmatch(r'(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}', line):
-        raise ValueError('Expected a numeric CPR line, e.g. 3.66.1')
-    if tuple(map(int, line.split('.'))) <= (3, 54, 0):
-        raise ValueError('Prerelease is below the stable minimum 3.54.0')
+        raise ValueError('Expected a numeric CPR line, e.g. 3.70.1')
+    if tuple(map(int, line.split('.'))) <= (3, 70, 0):
+        raise ValueError('Prerelease is below the stable minimum 3.70.0')
     return f'>={line}-0'
 
 
@@ -47,7 +47,7 @@ if __name__ == '__main__':
     parser.add_argument('--binary', required=True)
     parser.add_argument('--target', required=True)
     parser.add_argument('--output', default='dist')
-    parser.add_argument('--line', action='append', help='CPR numeric base, e.g. 3.66.1')
+    parser.add_argument('--line', action='append', help='CPR numeric base, e.g. 3.70.1')
     options = parser.parse_args()
     for version in options.line or LINES:
         build(options, version)

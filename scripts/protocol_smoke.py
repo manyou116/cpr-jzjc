@@ -1,6 +1,7 @@
 """Exercise the real plugin process against a deterministic mock RS host. No live accounts."""
 from __future__ import annotations
 import argparse
+import base64
 import copy
 import hashlib
 import json
@@ -62,7 +63,8 @@ def model_reply(count=330):
     return ','.join(str((i*137)%177+1 if i%2==0 else 178+(i*89)%178) for i in range(count))
 
 class Host:
-    def __init__(self, binary=BINARY, state=None, protocol_version=7):
+    def __init__(self, binary=None, state=None, protocol_version=9):
+        if binary is None:binary=BINARY
         self.protocol_version=protocol_version
         self.pause_reports=[]
         self.send_lock=threading.Lock();self.timers=[]
@@ -89,11 +91,19 @@ class Host:
         self.call_budgets=ready.get('call_budgets',{})
 
     def send(self,meta,data=None,payload=b''):
-        meta=copy.deepcopy(meta);encoded=b'' if data is None else raw(data)
+        meta=copy.deepcopy(meta)
+        context=b''
+        if self.protocol_version >= 9:
+            if meta['type']=='hello':data={**meta.pop('handshake'),'configuration':data}
+            elif meta['type']=='error':data=meta.pop('error')
+            elif meta['type']=='call':
+                context=raw(meta.pop('context'))
+                meta['context_bytes']=len(context)
+        encoded=b'' if data is None else raw(data)
         if encoded:meta['data_bytes']=len(encoded)
         head=raw(meta)
         with self.send_lock:
-            self.process.stdin.write(struct.pack('>IQ',len(head),len(encoded)+len(payload))+head+encoded+payload);self.process.stdin.flush()
+            self.process.stdin.write(struct.pack('>IQ',len(head),len(context)+len(encoded)+len(payload))+head+context+encoded+payload);self.process.stdin.flush()
 
     def receive(self):
         def read(n):
@@ -126,7 +136,9 @@ class Host:
             if kind=='callback' and self.protocol_version >= 7:
                 assert meta['id'] not in self.pending_callbacks, meta
                 self.pending_callbacks[meta['id']]=meta['parent_id']
-            return meta,json.loads(body[r:r+d]) if d else None,body[r+d:]
+            data=json.loads(body[r:r+d]) if d else None
+            if kind=='error' and self.protocol_version >= 9:meta['error']=data
+            return meta,data,body[r+d:]
 
     def start_call(self,method,params=None,payload=b'',stage='management',timeout_ms=30000):
         i=self.sequence;self.sequence+=2
@@ -287,7 +299,11 @@ class Host:
         if method=='host.model.stream_close':self.closes+=1;return {},b''
         if method=='host.http.do_stream':
             url=p['url']
-            if self.protocol_version >= 5:
+            if self.protocol_version >= 9:
+                for _,value in p['headers']:
+                    assert isinstance(value,str)
+                    base64.b64decode(value,validate=True)
+            elif self.protocol_version >= 5:
                 assert all(isinstance(v,list) and all(isinstance(b,int) and 0<=b<=255 for b in v) for _,v in p['headers'])
             if self.fail_download:raise SimulatedFault('network unavailable')
             assert url.startswith(('https://lm.ikale.io/data/','https://cdn.jsdmirror.com/npm/lmfpd-data@latest/')),url
@@ -1611,7 +1627,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),2) # Warmup + one slow probe; scoring never replays it.
         self.assertEqual(report['status'],'completed');self.assertEqual(len(report['rounds']),1);self.assertEqual(self.host.closes,0)
     def test_rpc_v7_cooperative_scheduling_and_callback_consumption(self):
-        self.assertEqual(self.host.protocol_version,7)
+        self.assertEqual(self.host.protocol_version,9)
         self.config(lowConfidencePercent=0,degradedPercent=100)
         identity=self.submit();self.host.callback_response_delay=0.05
         self.host.tick(2)
@@ -1623,7 +1639,7 @@ class Integration(unittest.TestCase):
         self.assertEqual(len(self.host.executions),1)
 
     def test_declared_budget_allows_parallel_responses_after_thirty_seconds(self):
-        self.assertEqual(self.host.protocol_version,7)
+        self.assertEqual(self.host.protocol_version,9)
         self.assertEqual(self.host.call_budgets,{'maintenance':180000,'management':170000})
         self.config(lowConfidencePercent=0,degradedPercent=100,maxConcurrency=4)
         ids=['acct-test',*[f'acct-long-{i}' for i in range(3)]]
@@ -2968,6 +2984,4 @@ class Integration(unittest.TestCase):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('--binary',type=Path,default=BINARY);args,remaining=parser.parse_known_args();BINARY=args.binary
-    # Host defaults are evaluated at definition time.
-    Host.__init__.__defaults__=(BINARY,None,7)
     unittest.main(argv=[sys.argv[0],*remaining])
