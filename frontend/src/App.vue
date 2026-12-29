@@ -11,7 +11,7 @@ import { ZDialog } from '@codex-proxy/ui/dialog'
 import { planLabel, planStyle } from './plans'
 import Settings from './components/Settings.vue'
 import AccountTimeline from './components/AccountTimeline.vue'
-import { api, active, date, percent, status, statusLabels, verdict } from './api'
+import { api, HostTimeout, type AccountCursor, active, date, percent, status, statusLabels, verdict } from './api'
 import { createRequestId } from './request-id'
 import { isPaused, protectionActions, protectionLabel } from './protection'
 import type { Account, Banks, Config, Protection, FilterStatus, ErrorTrigger, Group, Job, Report, TriggerCode } from './types'
@@ -591,14 +591,45 @@ async function poll() {
 function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
 
 let accountRead=0
-async function loadAccounts(progressive=false) {
+const accountPause=shallowRef<{cursor:AccountCursor;message:string}>()
+const accountProgress=ref<number>()
+const accountSyncedAt=ref<number>()
+async function loadAccounts(progressive=false, cursor:AccountCursor={rows:[],offset:0,limit:50,sync:createRequestId(),refresh:!progressive}) {
   const seq=++accountRead
-  const apply=(rows:Account[])=>{ if(!disposed && seq===accountRead) accounts.value=rows }
-  const result=await api.accounts(progressive ? apply : undefined)
-  apply(result.accounts)
+  const current=()=>!disposed && seq===accountRead
+  accountPause.value=undefined
+  accountProgress.value=cursor.offset
+  try {
+    const result=await api.accounts(rows=>{
+      accountProgress.value=rows.length
+      if(progressive) accounts.value=rows
+    }, cursor, current)
+    if(current()) {
+      accounts.value=result.accounts
+      accountSyncedAt.value=result.syncedAt
+    }
+  } catch(e) {
+    if(!current()) return
+    if(!(e instanceof HostTimeout)) throw e
+    accountPause.value={cursor,message:e.message}
+  } finally {
+    if(current()) accountProgress.value=undefined
+  }
 }
+function resumeAccounts() {
+  const paused=accountPause.value
+  if(paused) return action(()=>loadAccounts(!paused.cursor.refresh,paused.cursor))
+}
+function refreshAccounts() { return action(()=>loadAccounts()) }
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function load() { loading.value=true; try { const [b]=await Promise.all([api.bootstrap(),loadAccounts(true)]); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) } catch(e) { error.value=(e as Error).message } finally { loading.value=false } }
+async function loadBootstrap() { const b=await api.bootstrap(); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) }
+async function load() {
+  loading.value=true
+  const results=await Promise.allSettled([loadBootstrap(),loadAccounts(true)])
+  if(disposed) return
+  for(const result of results) if(result.status==='rejected') error.value=result.reason.message
+  loading.value=false
+}
 function openSubmit(ids:string[],recheck=false,audio=false) { audioCheck.value=audio; detailOpen.value=false; onlyRecovery.value=recheck; confirmIds.value=ids; confirmOpen.value=true }
 async function submit() {
   await action(async () => {
@@ -732,7 +763,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
 
     <div v-if="error" class="notice tone-danger flash" role="alert"><CircleAlert :size="16" aria-hidden="true" /><span>{{ error }}</span><button type="button" class="flash-close" aria-label="关闭错误提示" @click="error=''"><X :size="15" /></button></div>
     <div v-if="notice" class="notice tone-success flash" role="status"><CircleCheck :size="16" aria-hidden="true" /><span>{{ notice }}</span><button type="button" class="flash-close" aria-label="关闭提示" @click="notice=''"><X :size="15" /></button></div>
-    <p v-if="loading" class="loading-line">正在读取账户与插件配置…</p>
+    <div v-if="accountPause" class="notice tone-danger" role="alert">
+      <span>{{ accountPause.message }}。已读取 {{ accountPause.cursor.offset }} 个账户，列表尚未加载完整。</span>
+      <ZButton :disabled="busy || loading" @click="resumeAccounts">继续加载</ZButton>
+    </div>
+    <p v-if="loading || accountProgress !== undefined" class="loading-line">{{ accountProgress === undefined ? '正在读取插件配置…' : `正在读取账户，已读取 ${accountProgress} 个…` }}</p>
 
     <template v-if="tab==='accounts'">
       <section class="overview" :class="{ 'with-protection': showProtection }" aria-label="账户概览">
@@ -795,7 +830,8 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
             <ZSelect v-model="resultFilter" class="list-filter" :options="resultOptions" aria-label="检测结果筛选" @change="queueOnly=false;pausedOnly=false" />
           </div>
           <div class="list-actions">
-            <ZButton :disabled="busy" @click="action(loadAccounts)"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
+            <small v-if="accountSyncedAt" title="宿主中新增、删除或修改账户后，请点击刷新账户">上次同步 {{ new Date(accountSyncedAt).toLocaleString() }}</small>
+            <ZButton :disabled="busy || loading || accountProgress !== undefined" @click="refreshAccounts"><template #icon><RefreshCw :size="15" /></template>刷新账户</ZButton>
             <ZButton type="primary" :disabled="busy || !probeIds.length" @click="openSubmit(probeIds)"><template #icon><Play :size="15" /></template>检测所选（{{ probeIds.length }}）</ZButton>
           </div>
         </div>

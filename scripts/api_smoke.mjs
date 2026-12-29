@@ -1,6 +1,6 @@
 // Node 24 直接运行 TypeScript，验证页面实际使用的请求和分页合并逻辑。
 import assert from 'node:assert/strict'
-import { request } from '../frontend/src/api.ts'
+import { api, HostTimeout, request } from '../frontend/src/api.ts'
 
 const calls = []
 const response = (value, status = 200) => ({ status, body: new TextEncoder().encode(JSON.stringify(value)).buffer })
@@ -48,3 +48,25 @@ await assert.rejects(request('POST', 'api/config', { revision: 1 }), /配置冲�
 assert.equal(calls.length, 1)
 assert.deepEqual(JSON.parse(calls[0].body), { revision: 1 })
 console.log('API pagination: all fields, Unicode, query retention, snapshot restart, retry bound, invalid cursor and POST errors passed.')
+
+// The first 150 rows survive both a timeout and a manual resume.
+const cursor={rows:[],offset:0,limit:50}
+const timeout=()=>response({error:{code:'host_timeout',message:'HTTP 408'}},504)
+let failures=2
+install(input=>{
+  const q=new URLSearchParams(input.query), offset=Number(q.get('offset')), limit=Number(q.get('limit'))
+  if(offset===150 && failures>0){ failures--;return timeout() }
+  const end=Math.min(500,offset+limit)
+  return response({accounts:Array.from({length:end-offset},(_,i)=>({id:String(i+offset)})),nextOffset:end===500?null:end})
+})
+await assert.rejects(api.accounts(undefined,cursor),HostTimeout)
+assert.equal(cursor.offset,150)
+assert.equal(cursor.limit,10)
+assert.equal(calls.length,5)
+const resumed=await api.accounts(undefined,cursor)
+assert.equal(calls[5].query,'offset=150&limit=10')
+assert.deepEqual(resumed.accounts.map(a=>a.id),Array.from({length:500},(_,i)=>String(i)))
+install(()=>response({error:{message:'无权限'}},403))
+await assert.rejects(api.accounts(),/无权限/)
+assert.equal(calls.length,1)
+console.log('500 accounts: bounded fallback, resume at 150, stable IDs and no auth retry passed.')

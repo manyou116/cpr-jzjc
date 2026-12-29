@@ -1,5 +1,4 @@
-//! The only shared cache across RPCs is an *in-flight* page. No stale account
-//! authorisation, no background use of the first caller's HostClient.
+//! Only UI reads use completed snapshots. Background work shares in-flight pages only.
 use crate::{
     domain::Account,
     host::{self, fault},
@@ -7,17 +6,21 @@ use crate::{
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::OnceCell;
 
 pub const BACKGROUND_SIZE: usize = 100;
-const UI_SIZE: usize = 25;
 type Page = OnceCell<(Vec<Account>, bool)>;
 type PageMap = HashMap<(usize, usize), Weak<Page>>;
 #[derive(Default)]
-pub struct Pages(Mutex<PageMap>);
+struct UiSnapshot {
+    complete: Option<Arc<Value>>,
+    pending: Option<(String, Vec<Account>)>,
+}
+#[derive(Default)]
+pub struct Pages(Mutex<PageMap>, Mutex<UiSnapshot>);
 impl Pages {
     async fn page(&self, h: &HostClient, n: usize, size: usize) -> Result<Arc<Page>, PluginFault> {
         if !(1..=100_000 / size).contains(&n) {
@@ -38,19 +41,64 @@ impl Pages {
             .await?;
         Ok(cell)
     }
-    pub async fn window(&self, h: &HostClient, offset: usize) -> Result<Value, PluginFault> {
+    pub async fn window(
+        &self,
+        h: &HostClient,
+        offset: usize,
+        limit: &str,
+        sync: &str,
+        refresh: bool,
+    ) -> Result<Value, PluginFault> {
+        // Keep the legacy window for clients without a limit. Never expose the background retry path.
+        let size = match limit {
+            "" | "25" => 25,
+            "50" => 50,
+            "10" => 10,
+            _ => return Err(fault("账户分页大小无效")),
+        };
         if offset >= 100_000 {
             return Err(fault("账户分页位置无效，请刷新"));
         }
+        let tracked = !sync.is_empty() && sync.len() <= 80;
+        if tracked && offset == 0 {
+            let mut ui = self.1.lock().unwrap();
+            if !refresh && let Some(snapshot) = ui.complete.clone() {
+                drop(ui);
+                return Ok((*snapshot).clone());
+            }
+            ui.pending = Some((sync.to_owned(), Vec::new()));
+        }
         // Return the first available host page; the UI follows nextOffset.
-        let page = 1 + offset / UI_SIZE;
-        let chunk = self.page(h, page, UI_SIZE).await?;
+        let page = 1 + offset / size;
+        let chunk = self.page(h, page, size).await?;
         let (list, last) = chunk.get().unwrap();
         let rows = list
-            .get(offset % UI_SIZE..)
+            .get(offset % size..)
             .ok_or_else(|| fault("账户分页位置无效，请刷新"))?;
         let end = offset + rows.len();
-        Ok(json!({"accounts":rows,"nextOffset":(!*last).then_some(end)}))
+        let mut reply = json!({"accounts":rows,"nextOffset":(!*last).then_some(end)});
+        if tracked {
+            let mut ui = self.1.lock().unwrap();
+            if let Some((id, collected)) = &mut ui.pending
+                && id == sync
+                && collected.len() == offset
+            {
+                collected.extend_from_slice(rows);
+                if *last {
+                    let mut ids = HashSet::new();
+                    if !collected.iter().all(|row| ids.insert(&row.id)) {
+                        ui.pending = None;
+                        return Err(fault("账户列表发生变化，请刷新后重试"));
+                    }
+                    let synced = host::now();
+                    reply["syncedAt"] = json!(synced);
+                    let snapshot = json!({"accounts":collected,"nextOffset":null,"syncedAt":synced,"cached":true});
+                    ui.complete = Some(Arc::new(snapshot));
+                    ui.pending = None;
+                }
+            }
+        }
+        Ok(reply)
     }
 }
 

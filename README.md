@@ -7,7 +7,7 @@
 
 # CPR 账号降智检测
 
-**二开 2.1.50** 使用 CPR 3.70.0 SDK 重建，适配插件协议 9。支持全局音频快检、确认恢复后解除暂停、每账户最多 100 条检测历史和最近 10 次检测趋势。[发行说明](docs/releases/v2.1.50.md) · [下载正式版](https://github.com/manyou116/cpr-jzjc/releases/latest)。
+**二开 2.1.52** 使用 CPR 3.70.0 SDK 重建，适配插件协议 9。支持全局音频快检、确认恢复后解除暂停、每账户最多 100 条检测历史和最近 10 次检测趋势。[发行说明](docs/releases/v2.1.52.md) · [下载正式版](https://github.com/manyou116/cpr-jzjc/releases/latest)。
 
 [![Release](https://img.shields.io/github/v/release/manyou116/cpr-jzjc)](https://github.com/manyou116/cpr-jzjc/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -52,7 +52,7 @@
 
 | 项目 | 当前发布版本要求 |
 | --- | --- |
-| 插件版本 | **2.1.50（二开）** |
+| 插件版本 | **2.1.52（二开）** |
 | CPR 宿主 | 正式版 `>=3.70.0`，且须支持插件协议 9 |
 | 平台 | **Linux x86_64 / ARM64，glibc 2.36+** |
 | 运行模式 | `trustedProcess` |
@@ -62,7 +62,7 @@
 
 ### 首次安装
 
-1. 运行 `uname -m`：`x86_64` 下载 `cpr-jzjc-v2.1.50-linux-amd64.tar.gz`，`aarch64` 下载 `cpr-jzjc-v2.1.50-linux-arm64.tar.gz`。只安装对应的一份，SHA-256 校验值见发布说明。
+1. 运行 `uname -m`：`x86_64` 下载 `cpr-jzjc-v2.1.52-linux-amd64.tar.gz`，`aarch64` 下载 `cpr-jzjc-v2.1.52-linux-arm64.tar.gz`。只安装对应的一份，SHA-256 校验值见发布说明。
 2. 在 CPR 中打开「插件管理 → 安装插件 → 上传包」，上传下载的安装包并启用。
 3. 打开「账号降智检测 → 参数配置」，选择已有计量 Key，确认请求模型及判定规则，点击「保存全部参数」。
 4. 回到「账户检测」，先选择一个账户执行检测，在报告中查看结果，再按需启用批量检测或定时检查。
@@ -75,7 +75,7 @@
 
 ### 更新现有实例
 
-在 CPR 中将现有实例切换到 2.1.50，保留原有配置、检测历史和暂停记录。旧宿主请使用与其协议匹配的插件版本。
+在 CPR 中将现有实例切换到 2.1.52，保留原有配置、检测历史和暂停记录。旧宿主请使用与其协议匹配的插件版本。
 
 [2.1.19](https://github.com/Victor-Tau/cpr-jzjc/releases/tag/v2.1.19) 支持日志触发检测未降智后自动移回正常分组（默认关闭）。账户列表支持表头排序和订阅配色，参数配置改为单卡片切换。详见[发行说明](docs/releases/v2.1.19.md)。
 

@@ -1620,10 +1620,54 @@ class Integration(unittest.TestCase):
             with self.subTest(status=status,expected=expected):
                 calls.clear()
                 replies[:]=[(status,payload)]*count
-                message=self.host.request('api/accounts?offset=0',ok=False)['error']['message']
+                error=self.host.request('api/accounts?offset=0',ok=False)['error']
+                if status in (408,504):self.assertEqual(error['code'],'host_timeout')
+                message=error['message']
                 self.assertIn(expected,message)
                 self.assertNotIn('private',message)
                 self.assertEqual(len(calls),count)
+
+    def test_account_page_ui_snapshot(self):
+        expected=self.pool(500)
+        def load(token,refresh=False):
+            rows=[];offset=0
+            while offset is not None:
+                suffix='&refresh=1' if refresh and offset==0 else ''
+                part=self.host.request(f'api/accounts?limit=50&offset={offset}&sync={token}{suffix}')
+                rows.extend(part['accounts']);offset=part['nextOffset']
+            self.assertEqual([r['id'] for r in rows],expected)
+            self.assertGreater(part['syncedAt'],0)
+            return rows[0]['enabled']
+        self.assertTrue(load('first'))
+        self.assertEqual(len(self.host.account_pages),10)
+        self.host.account_pages.clear();self.host.enabled=False
+        self.assertTrue(load('reopen'))
+        self.assertEqual(self.host.account_pages,[])
+        self.host.request('api/accounts?limit=50&offset=0&refresh=1&sync=aborted')
+        self.assertTrue(load('still-complete'))
+        self.assertEqual(self.host.account_pages,[1])
+        self.host.account_pages.clear()
+        self.assertFalse(load('manual',True))
+        self.assertEqual(len(self.host.account_pages),10)
+        self.host.account_pages.clear()
+        self.assertFalse(load('after-refresh'))
+        self.assertEqual(self.host.account_pages,[])
+        self.host.enabled=True
+        self.assertTrue(self.host.request('api/accounts')['accounts'][0]['enabled'])
+
+    def test_account_page_adaptive_offset(self):
+        expected=self.pool(500)
+        for adaptive in (False,True):
+            got=[];offset=0;self.host.account_pages.clear()
+            while offset is not None:
+                size=10 if adaptive and offset>=150 else 50
+                data=self.host.request(f'api/accounts?offset={offset}&limit={size}')
+                self.assertEqual(len(data['accounts']),size)
+                got.extend(row['id'] for row in data['accounts'])
+                offset=data['nextOffset']
+            self.assertEqual(got,expected)
+            self.assertEqual(self.host.account_pages,[1,2,3,*range(16,51)] if adaptive else list(range(1,11)))
+        self.host.request('api/accounts?offset=0&limit=100',ok=False)
 
     def test_large_account_page_stays_within_host_limit(self):
         self.host.additional_accounts=[{'id':f'large-account-{i:04d}','name':'长账户名称'*200,

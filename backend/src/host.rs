@@ -159,7 +159,10 @@ async fn admin_request(
                 retry = false;
                 continue;
             }
-            return Err(fault(format!("宿主管理接口超时（HTTP {status}）")));
+            return Err(PluginFault::new(
+                ErrorCode::Timeout,
+                format!("宿主管理接口超时（HTTP {status}）"),
+            ));
         }
         return Err(fault(format!("宿主管理接口失败（HTTP {status}）")));
     };

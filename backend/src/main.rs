@@ -512,7 +512,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|groups| json!({"groups":groups}))
                 } else if method == "GET" && call.request.path == "api/accounts" {
                     let offset = query("offset").parse::<usize>().unwrap_or(0);
-                    accounts.window(&call.host, offset).await
+                    accounts
+                        .window(
+                            &call.host,
+                            offset,
+                            &query("limit"),
+                            &query("sync"),
+                            query("refresh") == "1",
+                        )
+                        .await
                 } else if method == "POST" && call.request.path == "api/dispatch" {
                     run_queue(&manager, &call.host, &call.context.instance_id, false)
                         .await
