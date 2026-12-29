@@ -1589,6 +1589,40 @@ class Integration(unittest.TestCase):
         self.assertEqual(json.loads(payload)['error']['code'],'pagination_changed')
         self.assertEqual(len(self.host.request('api/jobs')['jobs']),1200)
 
+    def test_account_page_admin_http_errors(self):
+        original=self.host.callback
+        replies=[]
+        calls=[]
+        def callback(method,p,body):
+            if method=='host.http.dispatch' and p['uri'].startswith('/api/admin/accounts?'):
+                self.assertEqual(p['timeout_ms'],15000)
+                calls.append(p['uri'])
+                if replies:
+                    status,payload=replies.pop(0)
+                    source={'kind':'handle','handle':self.host.stream(payload)} if payload else {'kind':'empty'}
+                    return {'status':status,'version':'HTTP/1.1','headers':[],'body':source,'response':None,'session':False},b''
+            return original(method,p,body)
+        self.host.callback=callback
+        replies.append((408,b''))
+        result=self.host.request('api/accounts?offset=0')
+        self.assertEqual(result['accounts'][0]['id'],'acct-test')
+        self.assertEqual(len(calls),2)
+        self.assertEqual(calls[0],calls[1])
+        for status,payload,expected,count in [
+            (504,b'<html>private</html>','超时（HTTP 504）',2),
+            (403,b'','失败（HTTP 403）',1),
+            (200,b'','空响应',1),
+            (200,b'<html>private</html>','JSON 格式无效',1),
+            (200,b'{','JSON 不完整',1),
+        ]:
+            with self.subTest(status=status,expected=expected):
+                calls.clear()
+                replies[:]=[(status,payload)]*count
+                message=self.host.request('api/accounts?offset=0',ok=False)['error']['message']
+                self.assertIn(expected,message)
+                self.assertNotIn('private',message)
+                self.assertEqual(len(calls),count)
+
     def test_large_account_page_stays_within_host_limit(self):
         self.host.additional_accounts=[{'id':f'large-account-{i:04d}','name':'长账户名称'*200,
             'provider':'openai','enabled':True,'status':'normal','planType':'plus','groups':[]}

@@ -118,23 +118,42 @@ pub async fn admin(
     uri: &str,
     data: Option<Value>,
 ) -> Result<Value, PluginFault> {
-    let body = data
-        .map(|v| HttpBody::from_bytes(serde_json::to_vec(&v).unwrap()))
-        .unwrap_or_else(HttpBody::empty);
-    let mut r = host
-        .dispatch_http(DispatchRequest {
-            settings: Value::Null,
-            method: method.into(),
-            uri: uri.into(),
-            version: Version::Http11,
-            headers: vec![MiddlewareHeader {
-                name: "content-type".into(),
-                value: b"application/json".to_vec(),
-            }],
-            timeout_ms: Some(5000),
-            body,
-        })
-        .await?;
+    // Only replay an idempotent account page read, never an admin mutation.
+    let mut retry = method == "GET" && uri.starts_with("/api/admin/accounts?") && data.is_none();
+    let mut data = data;
+    let mut r = loop {
+        let body = data
+            .take()
+            .map(|v| HttpBody::from_bytes(serde_json::to_vec(&v).unwrap()))
+            .unwrap_or_else(HttpBody::empty);
+        let mut response = host
+            .dispatch_http(DispatchRequest {
+                settings: Value::Null,
+                method: method.into(),
+                uri: uri.into(),
+                version: Version::Http11,
+                headers: vec![MiddlewareHeader {
+                    name: "content-type".into(),
+                    value: b"application/json".to_vec(),
+                }],
+                timeout_ms: Some(15_000),
+                body,
+            })
+            .await?;
+        let status = response.status;
+        if (200..300).contains(&status) {
+            break response;
+        }
+        let _ = response.body.close().await;
+        if matches!(status, 408 | 504) {
+            if retry {
+                retry = false;
+                continue;
+            }
+            return Err(fault(format!("宿主管理接口超时（HTTP {status}）")));
+        }
+        return Err(fault(format!("宿主管理接口失败（HTTP {status}）")));
+    };
     let mut bytes = vec![];
     while let Some(frame) = r.body.read().await? {
         if let HttpFrame::Data(c) = frame {
@@ -145,8 +164,25 @@ pub async fn admin(
             bytes.extend(c);
         }
     }
-    let v: Value = serde_json::from_slice(&bytes).map_err(|_| fault("宿主管理接口格式无效"))?;
-    if !(200..300).contains(&r.status) || v["code"] != 200 {
+    if bytes.is_empty() {
+        return Err(fault(format!(
+            "宿主管理接口返回空响应（HTTP {}）",
+            r.status
+        )));
+    }
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        let reason = if e.is_eof() {
+            "JSON 不完整"
+        } else {
+            "JSON 格式无效"
+        };
+        fault(format!(
+            "宿主管理接口{reason}（HTTP {}，{} 字节）",
+            r.status,
+            bytes.len()
+        ))
+    })?;
+    if v["code"] != 200 {
         return Err(fault(format!("宿主管理接口失败（HTTP {}）", r.status)));
     }
     Ok(v["data"].clone())
