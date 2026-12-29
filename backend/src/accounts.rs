@@ -7,22 +7,25 @@ use crate::{
 use gateway_plugin_sdk::{PluginFault, client::HostClient};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::OnceCell;
 
+pub const BACKGROUND_SIZE: usize = 100;
+const UI_SIZE: usize = 25;
 type Page = OnceCell<(Vec<Account>, bool)>;
+type PageMap = HashMap<(usize, usize), Weak<Page>>;
 #[derive(Default)]
-pub struct Pages(Mutex<HashMap<usize, Weak<Page>>>);
+pub struct Pages(Mutex<PageMap>);
 impl Pages {
-    async fn page(&self, h: &HostClient, n: usize) -> Result<Arc<Page>, PluginFault> {
-        if !(1..=1000).contains(&n) {
+    async fn page(&self, h: &HostClient, n: usize, size: usize) -> Result<Arc<Page>, PluginFault> {
+        if !(1..=100_000 / size).contains(&n) {
             return Err(fault("账户分页位置无效或超过100000个账户"));
         }
         let cell = {
             let mut pages = self.0.lock().unwrap();
-            let slot = pages.entry(n).or_default();
+            let slot = pages.entry((size, n)).or_default();
             if let Some(page) = slot.upgrade() {
                 page
             } else {
@@ -31,40 +34,23 @@ impl Pages {
                 page
             }
         };
-        cell.get_or_try_init(|| host::account_page(h, n)).await?;
+        cell.get_or_try_init(|| host::account_page(h, n, size))
+            .await?;
         Ok(cell)
     }
     pub async fn window(&self, h: &HostClient, offset: usize) -> Result<Value, PluginFault> {
         if offset >= 100_000 {
             return Err(fault("账户分页位置无效，请刷新"));
         }
-        let mut page = 1 + offset / 100;
-        let mut skip = offset % 100;
-        let mut rows = Vec::new();
-        let mut seen = HashSet::new();
-        loop {
-            let chunk = self.page(h, page).await?;
-            let (list, last) = chunk.get().unwrap();
-            if skip > list.len() {
-                return Err(fault("账户分页位置无效，请刷新"));
-            }
-            for a in list.iter().skip(skip) {
-                if !seen.insert(a.id.clone()) {
-                    return Err(fault("宿主账户分页重复"));
-                }
-                rows.push(a.clone());
-                if rows.len() == 500 {
-                    break;
-                }
-            }
-            let end = offset + rows.len();
-            if *last || rows.len() == 500 {
-                let more = !*last || (page - 1) * 100 + list.len() > end;
-                return Ok(json!({"accounts":rows,"nextOffset":more.then_some(end)}));
-            }
-            page += 1;
-            skip = 0;
-        }
+        // Return the first available host page; the UI follows nextOffset.
+        let page = 1 + offset / UI_SIZE;
+        let chunk = self.page(h, page, UI_SIZE).await?;
+        let (list, last) = chunk.get().unwrap();
+        let rows = list
+            .get(offset % UI_SIZE..)
+            .ok_or_else(|| fault("账户分页位置无效，请刷新"))?;
+        let end = offset + rows.len();
+        Ok(json!({"accounts":rows,"nextOffset":(!*last).then_some(end)}))
     }
 }
 
@@ -95,7 +81,7 @@ impl Cycle {
                     aliases: HashMap::new(),
                 };
                 for n in 1..=1000 {
-                    let page = pages.page(h, n).await?;
+                    let page = pages.page(h, n, BACKGROUND_SIZE).await?;
                     let (rows, last) = page.get().unwrap();
                     for a in rows {
                         let i = d.rows.len();

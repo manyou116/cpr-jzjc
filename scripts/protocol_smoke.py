@@ -277,6 +277,7 @@ class Host:
                 q=parse_qs(urlparse(uri).query);page=int(q['page'][0]);size=int(q['pageSize'][0])
                 self.account_pages.append(page)
                 data['items']=data['items'][(page-1)*size:page*size]
+                data['page']={'page':page,'pageSize':size,'total':data.pop('total')}
             else:raise AssertionError(uri)
             return {'status':200,'version':'HTTP/1.1','headers':[],'body':{'kind':'handle','handle':self.stream(raw({'code':200,'data':data}))},'response':None,'session':False},b''
         if method=='host.http.body_read':
@@ -391,7 +392,7 @@ class Integration(unittest.TestCase):
         while offset is not None:
             data=self.host.request('api/accounts?offset='+str(offset))
             got.extend(row['id'] for row in data['accounts']);offset=data['nextOffset']
-        self.assertEqual(got,expected);self.assertEqual(self.host.account_pages,list(range(1,21)))
+        self.assertEqual(got,expected);self.assertEqual(self.host.account_pages,list(range(1,81)))
         self.host.enabled=False
         self.assertFalse(self.host.request('api/accounts')['accounts'][0]['enabled'])
 
@@ -1603,13 +1604,14 @@ class Integration(unittest.TestCase):
                     return {'status':status,'version':'HTTP/1.1','headers':[],'body':source,'response':None,'session':False},b''
             return original(method,p,body)
         self.host.callback=callback
-        replies.append((408,b''))
+        self.pool(101)
         result=self.host.request('api/accounts?offset=0')
         self.assertEqual(result['accounts'][0]['id'],'acct-test')
-        self.assertEqual(len(calls),2)
-        self.assertEqual(calls[0],calls[1])
+        self.assertEqual(result['nextOffset'],25)
+        self.assertEqual(calls,['/api/admin/accounts?page=1&pageSize=25'])
         for status,payload,expected,count in [
-            (504,b'<html>private</html>','超时（HTTP 504）',2),
+            (408,b'','超时（HTTP 408）',1),
+            (504,b'<html>private</html>','超时（HTTP 504）',1),
             (403,b'','失败（HTTP 403）',1),
             (200,b'','空响应',1),
             (200,b'<html>private</html>','JSON 格式无效',1),
@@ -1627,7 +1629,11 @@ class Integration(unittest.TestCase):
         self.host.additional_accounts=[{'id':f'large-account-{i:04d}','name':'长账户名称'*200,
             'provider':'openai','enabled':True,'status':'normal','planType':'plus','groups':[]}
             for i in range(499)]
-        accounts=self.host.request('api/accounts')['accounts']
+        accounts=[];offset=0
+        while offset is not None:
+            page=self.host.request(f'api/accounts?offset={offset}')
+            self.assertEqual(len(page['accounts']),25)
+            accounts.extend(page['accounts']);offset=page['nextOffset']
         self.assertEqual(len(accounts),500)
         self.assertEqual(len({a['id'] for a in accounts}),500)
 

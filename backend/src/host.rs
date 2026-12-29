@@ -118,8 +118,17 @@ pub async fn admin(
     uri: &str,
     data: Option<Value>,
 ) -> Result<Value, PluginFault> {
-    // Only replay an idempotent account page read, never an admin mutation.
-    let mut retry = method == "GET" && uri.starts_with("/api/admin/accounts?") && data.is_none();
+    admin_request(host, method, uri, data, false).await
+}
+
+async fn admin_request(
+    host: &HostClient,
+    method: &str,
+    uri: &str,
+    data: Option<Value>,
+    background_page: bool,
+) -> Result<Value, PluginFault> {
+    let mut retry = background_page && method == "GET" && data.is_none();
     let mut data = data;
     let mut r = loop {
         let body = data
@@ -197,17 +206,23 @@ fn schedule_duty(account: &Value) -> Option<ScheduleDuty> {
 pub async fn account_page(
     host: &HostClient,
     page: usize,
+    size: usize,
 ) -> Result<(Vec<Account>, bool), PluginFault> {
     let mut result = vec![];
     let mut seen = BTreeSet::new();
 
-    let data = admin(
+    let data = admin_request(
         host,
         "GET",
-        &format!("/api/admin/accounts?page={page}&pageSize=100"),
+        &format!("/api/admin/accounts?page={page}&pageSize={size}"),
         None,
+        size == crate::accounts::BACKGROUND_SIZE,
     )
-    .await?;
+    .await
+    .map_err(|mut e| {
+        e.message = format!("{}（账户第 {page} 页，每页 {size} 条）", e.message);
+        e
+    })?;
     let items = data["items"]
         .as_array()
         .ok_or_else(|| fault("账户列表缺少items"))?;
@@ -244,10 +259,10 @@ pub async fn account_page(
             schedule_duty: schedule_duty(a),
         });
     }
-    let last = items.len() < 100
-        || data["total"]
-            .as_u64()
-            .is_some_and(|total| (page * 100) as u64 >= total);
+    let total = data["page"]["total"]
+        .as_u64()
+        .or_else(|| data["total"].as_u64());
+    let last = items.len() < size || total.is_some_and(|total| (page * size) as u64 >= total);
     Ok((result, last))
 }
 
