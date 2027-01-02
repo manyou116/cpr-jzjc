@@ -422,6 +422,15 @@ class Integration(unittest.TestCase):
         self.assertEqual(replay,[j['id'] for j in reversed(jobs)])
         self.assertFalse(self.host.executions)
 
+    def test_perf_bootstrap_revision_skips_repeat(self):
+        self.config(triggerErrorCodes=[])
+        ids=self.pool(300)
+        self.host.request('api/submit',dict(accountIds=ids,requestId='startup'))
+        first=self.host.request('api/bootstrap?progress=1')
+        self.assertEqual(len(first['jobs']),300)
+        update=self.host.request('api/progress?delta=1&since='+first['revision'])
+        self.assertFalse(update['changed']);self.assertIsNone(update['jobs'])
+
     def test_perf_delta_order_compatibility_and_batch_writes(self):
         self.config(triggerErrorCodes=[]);ids=self.pool(200)
         start=self.host.request('api/progress')['revision'];self.host.writes.clear()
@@ -2756,7 +2765,7 @@ class Integration(unittest.TestCase):
         self.host.additional_accounts=[
             {'id':'acct-two','name':'second','provider':'openai','enabled':True,'status':'normal','groups':[]},
             {'id':'acct-three','name':'third','provider':'openai','enabled':True,'status':'normal','groups':[]}]
-        self.assertEqual(self.host.request('api/bootstrap')['config']['maxConcurrency'],4)
+        self.assertEqual(self.host.request('api/bootstrap')['config']['maxConcurrency'],8)
         self.config(lowConfidencePercent=0,degradedPercent=100,maxConcurrency=3)
         ids=self.host.request('api/submit',{'accountIds':['acct-test','acct-two','acct-three'],'requestId':'parallel-wave'})['submitted']
         # A three-second upstream read: serial chains would spend about nine
@@ -2790,6 +2799,76 @@ class Integration(unittest.TestCase):
         self.assertEqual(right['status'],'cancelled')
         self.assertEqual(right['attempts'][0]['error'],'管理员取消检测')
         self.assertFalse(right['pendingProbe'])
+
+    def check_dispatch_lanes(self, count, ceiling, calls, late=False):
+        h=self.host;ids=self.pool(count)
+        self.config(maxConcurrency=ceiling,fastMode=False,lowConfidencePercent=0,degradedPercent=100,triggerErrorCodes=[])
+        h.request('api/submit',{'accountIds':ids,'requestId':'lanes'})
+        params={'method':'POST','path':'api/dispatch','query':'','content_type':'application/json','headers':[]}
+        parents=[h.start_call('management.handle',params,raw({}),timeout_ms=170000) for _ in range(1 if late else calls)]
+        peak=0;held=[];per_parent={};original=h.send;receive=h.receive
+        target=min(count,ceiling,16*calls)
+        # Hold stream reads until all slots are occupied. Never contact a real provider.
+        def track():
+            meta,data,body=receive()
+            if meta.get('method')=='host.model.stream_read':
+                per_parent[meta['id']]=meta['parent_id']
+            return meta,data,body
+        def send(meta,data=None,payload=b''):
+            nonlocal peak
+            if meta['type']=='result' and meta['id'] in per_parent:
+                held.append((meta,data,payload))
+                if late and len(held)==16 and len(parents)==1:
+                    parents.append(h.start_call('management.handle',params,raw({}),timeout_ms=170000))
+                peak=max(peak,len(held))
+                parent=per_parent[meta['id']]
+                self.assertIn(parent,parents)
+                self.assertLessEqual(sum(per_parent[x[0]['id']]==parent for x in held),16)
+                if len(held)>=target or len(per_parent)==count:
+                    for reply in held:original(*reply)
+                    held.clear()
+            else:original(meta,data,payload)
+        h.send=send;h.receive=track
+        for parent in parents:
+            data,_=h.finish_call(parent,'management.handle');self.assertEqual(data['status'],200)
+        self.assertEqual(peak,target)
+        self.assertCountEqual([p['account_id'] for p,_ in h.executions],ids)
+        self.assertEqual(h.request('api/progress')['dispatchWorkers'],0)
+
+    def test_dispatch_cancel_releases_helpers(self):
+        h=self.host
+        self.config(maxConcurrency=64,triggerErrorCodes=[])
+        self.submit()
+        params={'method':'POST','path':'api/dispatch','query':'','content_type':'application/json','headers':[]}
+        parents=[h.start_call('management.handle',params,raw({}),timeout_ms=170000) for _ in range(4)]
+        first,_,_=h.receive()
+        self.assertEqual(first['type'],'callback')
+        leader=first['parent_id']
+        h.send({'type':'cancel','id':leader})
+        done=set()
+        while len(done)<4:
+            meta,data,_=h.receive()
+            self.assertIn(meta['id'],parents)
+            self.assertEqual(meta['type'],'cancelled' if meta['id']==leader else 'result')
+            done.add(meta['id'])
+        self.assertEqual(h.request('api/progress')['dispatchWorkers'],0)
+        self.assertFalse(h.executions)
+        h.request('api/dispatch',{})
+        self.assertEqual(len(h.executions),1)
+
+    def test_dispatch_concurrency_boundaries(self):
+        self.config(maxConcurrency=64,protection={'enabled':True,'concurrency':32})
+        b=self.host.request('api/bootstrap')
+        self.assertEqual(b['config']['maxConcurrency'],64)
+        self.assertEqual(b['config']['protection']['concurrency'],32)
+        for value in (0,65):
+            self.host.request('api/config',{'config':{**b['config'],'maxConcurrency':value},'revision':b['configRevision']},ok=False)
+        self.assertEqual(self.host.request('api/bootstrap')['config']['maxConcurrency'],64)
+
+    def test_dispatch_four_parents(self):self.check_dispatch_lanes(64,64,4)
+    def test_dispatch_late_helper(self):self.check_dispatch_lanes(32,32,2,late=True)
+    def test_dispatch_partial_lane(self):self.check_dispatch_lanes(31,24,2)
+    def test_dispatch_single_parent_fallback(self):self.check_dispatch_lanes(25,64,1)
 
     def test_sixteen_way_wave_finishes_near_deadline_with_slow_storage(self):
         ids=['acct-test']+[f'acct-{i}' for i in range(1,16)]

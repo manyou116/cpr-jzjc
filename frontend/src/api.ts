@@ -45,9 +45,9 @@ export async function request<T>(method: string, path: string, body?: unknown): 
   }
   throw new Error('数据正在更新，请稍后重试')
 }
-export interface Bootstrap { config: Config; configRevision: number; groups: Group[]; keys: { id: string; name: string }[]; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }
+export interface Bootstrap { revision?: string; config: Config; configRevision: number; groups: Group[]; keys: { id: string; name: string }[]; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }
 export const api = {
-  bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap'),
+  bootstrap: () => request<Bootstrap>('GET', 'api/bootstrap?progress=1'),
   accounts: async (onPage?: (accounts:Account[])=>void, cursor: AccountCursor = {rows:[],offset:0,limit:50}, active=()=>true) => {
     let syncedAt: number | undefined
     const seen = new Set(cursor.rows.map(row=>row.id))
@@ -72,12 +72,12 @@ export const api = {
       cursor.rows.push(...page.accounts)
       cursor.offset = cursor.rows.length
       if (page.nextOffset === null) { syncedAt=page.syncedAt; break }
-      onPage?.(cursor.rows.slice())
+      onPage?.(cursor.rows)
     }
     return { accounts:cursor.rows, syncedAt }
   },
   models: (key: string) => request<{ models: string[] }>('GET', `api/models?keyId=${encodeURIComponent(key)}`),
-  progress: (since?: string) => request<{ revision: string; changed: boolean; delta?:boolean; previousRevision?:string; removedJobIds?:string[]; filterStatus?:FilterStatus; dispatchReady?: boolean; dispatchLimit?: number; jobs: Job[] | null; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}&delta=1`}`),
+  progress: (since?: string) => request<{ revision: string; changed: boolean; delta?:boolean; previousRevision?:string; removedJobIds?:string[]; filterStatus?:FilterStatus; dispatchReady?: boolean; dispatchWorkers?: number; dispatchLimit?: number; jobs: Job[] | null; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', `api/progress${since === undefined ? '' : `?since=${encodeURIComponent(since)}&delta=1`}`),
   jobs: () => request<{ revision?:string; jobs: Job[]; banks: Banks; nextDue: number | null; scheduleError: string | null; errorTrigger?: ErrorTrigger }>('GET', 'api/jobs'),
   trends: (ids:string[]) => request<{trends:Record<string,Job[]>}>('GET', `api/trends?ids=${encodeURIComponent(JSON.stringify(ids))}`),
   timeline: (accountId: string) => request<{rows:Job[]}>('GET', `api/timeline?accountId=${encodeURIComponent(accountId)}`),
@@ -103,7 +103,8 @@ export const api = {
   moveAccountGroup: (accountId: string, group: 'normal' | 'degraded') => request<{ moved: boolean }>('POST', `api/move-${group}`, { accountId }),
   bank: (operation: 'check' | 'apply' | 'rollback' | 'builtin') => request<Banks>('POST', `api/banks/${operation}`, {}),
 }
-export const date = (value: number | string | null | undefined) => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '—'
+const dateFormatter=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})
+export const date = (value: number | string | null | undefined) => value ? dateFormatter.format(new Date(value)) : '—'
 export const percent = (n: number | null | undefined) => n == null ? '—' : `${(n * 100).toFixed(1)}%`
 export const active = (job?: Job) => !!job && ['queued', 'running'].includes(job.status)
 export const verdict = (s: string) => ({ audio_accepted: '音频已接受', not_measured: '非实测', degraded: '确认降智', suspected: '疑似降智', low_confidence: '低置信度复测', inconclusive: '证据不足', no_match: '未降智', queued: '排队中', running: '检测中', failed: '检测失败', interrupted: '已中断', cancelled: '已取消', completed: '已完成' }[s] || s || '尚未检测')

@@ -78,25 +78,38 @@ try {
     }
     try {const url=new URL(route.request().url()); const file=resolve(dist,url.pathname==='/'?'index.html':'.'+url.pathname);assert(file.startsWith(dist+'/'));const body=await readFile(file);await route.fulfill({body,contentType:({'.html':'text/html','.js':'text/javascript','.css':'text/css'})[extname(file)] || 'application/octet-stream'})}catch{await route.fulfill({status:404,body:''})}
   })
-  if (process.env.UI_SCALE==='1') {
+  if (process.env.UI_LANES==='1') {
     await page.addInitScript(()=>{
+      window.__fixture.bootstrap.config.maxConcurrency=Number(location.search.slice(1))
+      window.__fixture.dispatchReady=true
+    })
+    for(const ceiling of [16,24,32,48,64]){
+      await page.goto(`http://plugin.test/?${ceiling}`)
+      await page.waitForFunction(()=>window.__calls.some(c=>c.path==='api/dispatch'),null,{timeout:5000})
+      const count=await page.evaluate(()=>window.__calls.filter(c=>c.path==='api/dispatch').length)
+      assert.equal(count,Math.ceil(ceiling/16));console.log({ceiling,count})
+    }
+    assert.deepEqual(errors,[])
+  } else if (process.env.UI_SCALE==='1') {
+    const count=Number(process.env.UI_ACCOUNTS||1000), expectedRows=Number(process.env.UI_ROWS||20)
+    await page.addInitScript(count=>{
       const f=window.__fixture, b=f.bootstrap, original=window.codexProxyPlugin.request
-      f.accounts=Array.from({length:1000},(_,i)=>({...f.accounts[0],id:`a-${i}`,email:`acct-${i}@test.invalid`,name:`acct-${i}`,enabled:true}))
-      b.jobs=f.accounts.map((a,i)=>({...b.jobs[0],id:'j'+i,accountId:a.id,accountName:a.name,status:i===999?'running':'completed'}))
+      f.accounts=Array.from({length:count},(_,i)=>({...f.accounts[0],id:`a-${i}`,email:`acct-${i}@test.invalid`,name:`acct-${i}`,enabled:true}))
+      b.jobs=f.accounts.map((a,i)=>({...b.jobs[0],id:'j'+i,accountId:a.id,accountName:a.name,status:i===count-1?'running':'completed'}))
       window.codexProxyPlugin.request=async input=>{
         const q=new URLSearchParams(input.query), since=q.get('since')
         let data
         if(input.path==='api/accounts'){
           const start=Number(q.get('offset')||0)
-          data={accounts:f.accounts.slice(start,start+500),nextOffset:start===0?500:null}
+          data={accounts:f.accounts.slice(start,start+50),nextOffset:start+50<count?start+50:null}
         }else if(input.path==='api/progress' && since && q.get('delta')==='1' && f.patch){
-          data={revision:'ui:2',changed:since!=='ui:2',delta:true,previousRevision:since,removedJobIds:['j999'],jobs:[{...b.jobs[3],position:3,status:'running'},{...b.jobs[10],position:10,status:'running'}]}
+          data={revision:'ui:2',changed:since!=='ui:2',delta:true,previousRevision:since,removedJobIds:['j'+(count-1)],jobs:[{...b.jobs[3],position:3,status:'running'},{...b.jobs[10],position:10,status:'running'}]}
         }else{return original(input)}
         return {status:200,contentType:'application/json',body:new TextEncoder().encode(JSON.stringify(data)).buffer}
       }
-    })
+    },count)
     await page.goto('http://plugin.test/')
-    await page.waitForFunction(()=>document.querySelectorAll('tbody .identity b').length===100 && document.querySelector('[aria-label="全部账户 1000"]'))
+    await page.waitForFunction(([count,size])=>document.querySelectorAll('tbody .identity b').length===size && document.querySelector(`[aria-label="全部账户 ${count}"]`),[count,expectedRows],{timeout:8000})
     const times=await page.evaluate(async()=>{
       const click=async name=>{
         const el=document.querySelector(`button[aria-label^="${name}"]`),t=performance.now()
@@ -106,9 +119,9 @@ try {
       const result=[];for(let i=0;i<5;i++){result.push([await click('检测队列'),await click('全部账户')])}
       await click('检测队列');window.__fixture.patch=true;return result
     })
-    for(const [[,filtered],[,unfiltered]] of times){assert.equal(filtered,1);assert.equal(unfiltered,100)}
+    for(const [[,filtered],[,unfiltered]] of times){assert.equal(filtered,1);assert.equal(unfiltered,expectedRows)}
     await page.waitForFunction(()=>document.querySelectorAll('tbody .identity b').length===2,null,{timeout:5000})
-    assert.deepEqual(errors,[]);console.log(JSON.stringify({accounts:1000,filterMs:times.map(v=>v[0][0]),allMs:times.map(v=>v[1][0]),multiDelta:true}))
+    assert.deepEqual(errors,[]);console.log(JSON.stringify({accounts:count,expectedRows,filterMs:times.map(v=>v[0][0]),allMs:times.map(v=>v[1][0]),multiDelta:true}))
   } else {
   await page.goto('http://plugin.test/')
   await page.getByRole('textbox',{name:'搜索账户',exact:true}).waitFor()
@@ -449,9 +462,9 @@ try {
   assert.equal(await timeout.inputValue(),'120')
   assert.equal(await timeout.getAttribute('max'),null)
   const parallel=page.getByRole('spinbutton',{name:/^并行检测数（批内同时探测账户数）/})
-  assert.equal(await parallel.inputValue(),'4')
+  assert.equal(await parallel.inputValue(),String(fixture.bootstrap.config.maxConcurrency))
   assert.equal(await parallel.getAttribute('min'),'1')
-  assert.equal(await parallel.getAttribute('max'),'16')
+  assert.equal(await parallel.getAttribute('max'),'64')
   await selectSection('rules')
   const failureRetries=page.getByRole('spinbutton',{name:'失败后重试（次）',exact:true})
   assert.equal(await failureRetries.getAttribute('min'),'0')

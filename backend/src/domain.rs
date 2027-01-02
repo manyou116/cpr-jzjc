@@ -177,7 +177,7 @@ fn default_challenges_per_round() -> u32 {
     1
 }
 fn default_max_concurrency() -> u32 {
-    4
+    8
 }
 fn default_retention_per_account() -> u32 {
     DEFAULT_RETENTION_PER_ACCOUNT
@@ -223,7 +223,7 @@ impl Default for Config {
             auto_check_updates: false,
             update_interval_hours: 24,
             mirror_prefix: String::new(),
-            max_concurrency: 4,
+            max_concurrency: default_max_concurrency(),
             challenges_per_round: default_challenges_per_round(),
         }
     }
@@ -331,8 +331,8 @@ impl Config {
         if !(1..=3).contains(&self.challenges_per_round) {
             return Err("每轮挑战数须为1至3".into());
         }
-        if !(1..=16).contains(&self.max_concurrency) {
-            return Err("并行检测数须为1至16".into());
+        if !(1..=crate::lanes::MAX_TOTAL).contains(&self.max_concurrency) {
+            return Err("并行检测数须为1至64".into());
         }
         let fingerprint = self.probe_mode.uses_fingerprint()
             || self

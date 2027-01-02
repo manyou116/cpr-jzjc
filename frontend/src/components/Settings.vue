@@ -80,7 +80,7 @@ const guardNumbers = [
   {key:'maxHours', label:'最长连续暂停（小时）', max:720},
   {key:'firstMinutes', label:'首次复检等待（分钟）', max:43200},
   {key:'intervalMinutes', label:'后续复检间隔（分钟）', max:43200},
-  {key:'concurrency', label:'恢复检测并发', max:16},
+  {key:'concurrency', label:'恢复检测并发', max:32},
 ] as const
 const aliases = ref(aliasText(cfg.value))
 const codesText = ref(cfg.value.triggerErrorCodes.join(', '))
@@ -122,8 +122,8 @@ const requestNumbers: NumberField[] = [
   { key: 'maxOutputTokens', label: '输出 token 上限', min: 512, max: 16384, help: '范围 512–16384。' },
   { key: 'timeoutSeconds', label: '单次请求超时（秒）', min: 0, step: 1, help: '默认 120 秒，0 表示仅受宿主调用预算限制。',
     detail: '执行时会提前预留校验和保存时间；页面即时执行预算为 170 秒，后台维护预算为 180 秒，默认 120 秒请求可完整等待，更长请求仍受本次剩余预算约束。预算内收到的部分正文通过样本校验后可接纳；仅推理内容不能作为样本。' },
-  { key: 'maxConcurrency', label: '并行检测数（批内同时探测账户数）', min: 1, max: 16, step: 1, help: '默认 4，最多 16；过大可能触发计量 Key 限流。',
-    detail: '同一后台回调内最多并行检测的账户数，可提升批量检测整体速度；宿主限制单次回调最多 16 路并发流，过大也可能触发计量 Key 限流而浪费重试。' },
+  { key: 'maxConcurrency', label: '并行检测数（批内同时探测账户数）', min: 1, max: 64, step: 1, help: '默认 8，最多 64。超过 16 路需保持插件页面打开。',
+    detail: '每个调用最多 16 路，页面最多协同 4 个执行器。仅后台维护时最多 16 路。建议先试 24 路并开启极速调度；受宿主容量、计量 Key 限流及内存影响，实际并发可能低于设定值。' },
 ]
 const ruleNumbers: NumberField[] = [
   { key: 'lowConfidencePercent', label: '低置信度复测阈值（%）', min: 0, max: 100, step: 0.1, help: '最高候选概率低于此值时自动复测。' },

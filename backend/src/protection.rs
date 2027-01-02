@@ -68,9 +68,9 @@ impl Settings {
         }
         if !(1..=43200).contains(&self.first_minutes)
             || !(1..=43200).contains(&self.interval_minutes)
-            || !(1..=16).contains(&self.concurrency)
+            || !(1..=32).contains(&self.concurrency)
         {
-            return Err("复检间隔须为 1–43200 分钟，并发数须为 1–16".into());
+            return Err("复检间隔须为 1–43200 分钟，并发数须为 1–32".into());
         }
         if self.enabled
             && !self.require_recovery

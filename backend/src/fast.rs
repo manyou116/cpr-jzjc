@@ -41,11 +41,15 @@ pub struct Dispatch {
 
 impl Dispatch {
     pub fn limit(&self, cfg: &Config) -> usize {
-        let ceiling = cfg.max_concurrency.clamp(1, 16) as usize;
+        let ceiling = cfg.max_concurrency.clamp(1, crate::lanes::MAX_TOTAL) as usize;
         if !cfg.fast_mode {
             return ceiling;
         }
-        ceiling.min(if self.window == 0 { 4 } else { self.window })
+        ceiling.min(if self.window == 0 {
+            if ceiling > 16 { 8 } else { 4 }
+        } else {
+            self.window
+        })
     }
 
     pub fn observe(&mut self, cfg: &Config, diag: &ProbeDiagnostics, ok: bool, now: u64) {
@@ -107,6 +111,36 @@ pub fn retry_ms(d: &ProbeDiagnostics, base: u32, id: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_window_respects_new_ceiling_and_backoff() {
+        let mut pool = Dispatch::default();
+        let cfg = Config {
+            fast_mode: true,
+            max_concurrency: 64,
+            ..Config::default()
+        };
+        let mut d: ProbeDiagnostics = serde_json::from_value(
+            serde_json::json!({"kind":"completed","elapsedMs":1,"receivedBytes":2}),
+        )
+        .unwrap();
+        assert_eq!(pool.limit(&cfg), 8);
+        for _ in 0..600 {
+            pool.observe(&cfg, &d, true, 0);
+        }
+        assert_eq!(pool.limit(&cfg), 64);
+        d.failure = Some(serde_json::from_value(serde_json::json!({"httpStatus":503})).unwrap());
+        pool.observe(&cfg, &d, false, 100);
+        assert_eq!(pool.limit(&cfg), 32);
+        d.failure = None;
+        for _ in 0..32 {
+            pool.observe(&cfg, &d, true, 15099);
+        }
+        assert_eq!(pool.limit(&cfg), 32);
+        for _ in 0..32 {
+            pool.observe(&cfg, &d, true, 15100);
+        }
+        assert_eq!(pool.limit(&cfg), 36);
+    }
     #[test]
     fn adaptive_limit_and_server_delay() {
         let mut pool = Dispatch::default();

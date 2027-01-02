@@ -6,6 +6,7 @@ mod engine;
 mod fast;
 mod history;
 mod host;
+mod lanes;
 mod lmfpd;
 mod management;
 mod manager;
@@ -143,9 +144,25 @@ async fn handle(
         serde_json::from_slice(&call.payload).map_err(|_| host::fault("请求JSON格式无效"))?
     };
     match (call.request.method.as_str(), call.request.path.as_str()) {
-        ("GET", "api/bootstrap") => Ok(
-            json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"jobs":m.summaries(),"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()}),
-        ),
+        ("GET", "api/bootstrap") => {
+            let mut data = json!({"config":m.control.config,"configRevision":m.control.config_revision,"banks":m.bank_status(),"keys":host::keys(h).await?,"groups":host::groups(h).await?,"nextDue":m.control.next_due,"scheduleError":m.control.schedule_error,"lastScheduleAt":m.control.last_schedule_at,"errorTrigger":m.trigger_status()});
+            // Pair summaries and revision from the same read, never a later revision.
+            // For multi-part replies keep the original stable summaries (no live phase ticks).
+            if query("progress") == "1"
+                && query("pageSnapshot").is_empty()
+                && let Some(mut snapshot) = m.progress.read(None, true)
+            {
+                data["jobs"] = snapshot["jobs"].take();
+                data["revision"] = snapshot["revision"].take();
+                if serde_json::to_vec(&data).is_ok_and(|body| body.len() <= management::PAGE_BYTES)
+                {
+                    return Ok(data);
+                }
+                data.as_object_mut().unwrap().remove("revision");
+            }
+            data["jobs"] = Value::Array(m.summaries());
+            Ok(data)
+        }
         ("GET", "api/protection") => m
             .protection
             .filter
@@ -382,8 +399,10 @@ async fn run_queue(
             armed: true,
         };
         m.instance_id = instance_id.to_owned();
+        let owner = m.lanes.start(host, m.control.config.max_concurrency);
         let mut m = manager::Runner::new(manager, m);
         let result = m.tick(host, budget, window, maintenance && first).await;
+        drop(owner);
         m.protection.sync_display(host).await;
         first = false;
         guard.armed = false;
@@ -431,6 +450,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let progress = Arc::new(progress::Progress::new());
     let manager = manager::Manager::new(progress.clone());
     let accounts = manager.accounts.clone();
+    let lanes = manager.lanes.clone();
     let management_reload = manager.reload_flag();
     let scheduler = manager.protection.filter.clone();
     let monitor = scheduler.clone();
@@ -459,6 +479,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .management(registration(), move |call| {
             let monitor = monitor.clone();
             let accounts = accounts.clone();
+            let lanes = lanes.clone();
             let manager = manager.clone();
             let progress = progress.clone();
             let reload_signal = management_reload.clone();
@@ -485,9 +506,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     value["filterStatus"] = monitor.status();
                                 }
                                 // Computed on every poll, even if only time changed.
-                                value["dispatchReady"] = json!(manager.try_lock().is_ok_and(|m| {
-                                    m.execution.try_lock().is_ok() && m.has_due_jobs()
-                                }));
+                                let (workers, room) = lanes.status();
+                                value["dispatchWorkers"] = json!(workers);
+                                value["dispatchReady"] = json!(
+                                    room || manager.try_lock().is_ok_and(|m| {
+                                        m.execution.try_lock().is_ok() && m.has_due_jobs()
+                                    })
+                                );
                                 value
                             }),
                         "api/jobs" => progress.read(None, false),
@@ -522,9 +547,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         )
                         .await
                 } else if method == "POST" && call.request.path == "api/dispatch" {
-                    run_queue(&manager, &call.host, &call.context.instance_id, false)
-                        .await
-                        .map(|()| json!({"ok":true}))
+                    if let Some(done) = lanes.join(&call.host) {
+                        // Keep this parent alive until all its model streams have drained.
+                        let _ = done.await;
+                        Ok(json!({"ok":true}))
+                    } else {
+                        run_queue(&manager, &call.host, &call.context.instance_id, false)
+                            .await
+                            .map(|()| json!({"ok":true}))
+                    }
                 } else if call.request.method == "POST" && call.request.path == "api/cancel" {
                     match serde_json::from_slice::<Value>(&call.payload) {
                         Ok(body) => match cancel_source(&body).and_then(|source| {

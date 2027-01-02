@@ -156,6 +156,7 @@ pub struct Manager {
     pub control: Control,
     pub accounts: Arc<Pages>,
     pub execution: Arc<Mutex<()>>,
+    pub lanes: Arc<crate::lanes::Pool>,
     pub protection: crate::protection::Protection,
     version: Option<u64>,
     pub jobs: Vec<(Job, Option<u64>)>,
@@ -177,6 +178,7 @@ impl Manager {
             control: Control::default(),
             accounts: Default::default(),
             execution: Default::default(),
+            lanes: Default::default(),
             protection: Default::default(),
             version: None,
             jobs: vec![],
@@ -2203,6 +2205,7 @@ impl Runner<'_> {
             .collect::<std::collections::VecDeque<_>>();
         let mut considered: BTreeSet<_> = candidates.iter().cloned().collect();
         let mut pending = BTreeMap::new();
+        let mut pending_accounts = BTreeSet::new();
         let mut probes = JoinSet::new();
         let mut recovering = 0usize;
         let mut deferred = false;
@@ -2253,18 +2256,36 @@ impl Runner<'_> {
                 {
                     continue;
                 }
+                // Do not issue a second request for an account already in this wave.
+                if pending_accounts.contains(&self.jobs[i].0.account_id) {
+                    continue;
+                }
                 // Skipped indices remain unvisited for the next wave.
                 let recovery = self.jobs[i].0.source == "recovery";
                 if recovery && recovering >= recovery_limit {
                     continue;
                 }
+                let Some((stream_host, permit)) = self.lanes.acquire() else {
+                    candidates.push_front(self.jobs[i].0.id.clone());
+                    break;
+                };
                 visited.insert(self.jobs[i].0.id.clone());
                 self.last_job_source = Some(self.jobs[i].0.source.clone());
                 match self.begin_probe(host, i, reserve).await {
-                    Ok(Some(task)) => {
+                    Ok(Some(mut task)) => {
+                        task.host = stream_host;
+                        if let Some(remaining) = task.host.remaining_budget() {
+                            let end =
+                                tokio::time::Instant::now() + remaining.saturating_sub(reserve);
+                            task.deadline = Some(task.deadline.map_or(end, |d| d.min(end)));
+                        }
+                        pending_accounts.insert(task.job.account_id.clone());
                         recovering += usize::from(recovery);
                         pending.insert(task.job.id.clone(), self.jobs[i].1);
-                        probes.spawn(task.run());
+                        probes.spawn(async move {
+                            let _permit = permit;
+                            task.run().await
+                        });
                     }
                     Ok(None) => deferred = self.jobs[i].0.active(),
                     Err(e) => {
@@ -2279,6 +2300,12 @@ impl Runner<'_> {
                 }
             }
             let mut received = vec![];
+            // A helper may attach after the leader has already filled all 16 slots.
+            let awaiting_lane = !deferred
+                && !candidates.is_empty()
+                && !probes.is_empty()
+                && probes.len() < limit
+                && limit > crate::lanes::PER_CALL;
             // A second submit cannot obtain the single runner permit. Wake this
             // runner instead of parking the entire new batch behind a slow tail.
             let can_refill = fast
@@ -2321,6 +2348,22 @@ impl Runner<'_> {
                     continue;
                 };
                 result
+            } else if awaiting_lane {
+                let lanes = self.lanes.clone();
+                let event = self
+                    .unlocked(async {
+                        tokio::select! {
+                            biased;
+                            result = probes.join_next() => Some(result),
+                            () = lanes.joined.notified() => None,
+                        }
+                    })
+                    .await;
+                if !self.loaded || self.reload_required.load(Ordering::SeqCst) {
+                    return Err(fault("状态需要重新载入"));
+                }
+                let Some(result) = event else { continue };
+                result
             } else {
                 self.unlocked(probes.join_next()).await
             };
@@ -2331,6 +2374,7 @@ impl Runner<'_> {
                     .iter()
                     .position(|(j, _)| j.id == id)
                     .ok_or_else(|| fault("探针任务返回了未知任务"))?;
+                pending_accounts.remove(&self.jobs[index].0.account_id);
                 recovering -= usize::from(self.jobs[index].0.source == "recovery");
                 if !self.loaded || self.reload_required.load(Ordering::SeqCst) {
                     return Err(fault("状态需要重新载入"));
@@ -2660,8 +2704,8 @@ impl Manager {
     /// parallel wave before the host cancels the maintenance RPC. Larger waves
     /// need more time for validation and per-job state writes.
     fn finish_reserve(wave: usize) -> std::time::Duration {
-        let extra = u64::try_from(wave.saturating_sub(1)).unwrap_or(15) * 180;
-        std::time::Duration::from_millis((300 + extra).min(3000))
+        let extra = wave.saturating_sub(1).min(63) as u64 * 180;
+        std::time::Duration::from_millis(300 + extra)
     }
     fn effective_reserve(&self, requested: std::time::Duration) -> std::time::Duration {
         requested.min(

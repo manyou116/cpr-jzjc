@@ -26,7 +26,11 @@ const allGroups = ref<Group[]>([])
 const settingsSection = ref('request')
 const keys = ref<{ id:string; name:string }[]>([]), revision = ref(0), settingsKey = ref(0), nextDue = ref<number|null>(null), scheduleError = ref<string|null>(null)
 const errorTrigger = ref<ErrorTrigger>()
-const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), pageSize = ref(100), selected = ref<string[]>([])
+const search = ref(''), plan = ref(''), state = ref(''), group = ref(''), resultFilter = ref(''), page = ref(1), preferredSize = ref<number>(), selected = ref<string[]>([])
+const pageSize = computed({
+  get:()=>preferredSize.value ?? (accounts.value.length>=300 ? 20 : 100),
+  set:(size:number)=>{preferredSize.value=size},
+})
 const queueOnly = ref(false), stageFilter = ref('')
 const duties = {
   onDuty: {label:'当班', icon:Sun, tone:'success'},
@@ -221,15 +225,16 @@ const activeSets=computed(()=>{
 const manualActive = (a:Account) => activeSets.value.locked.has(a.id)
 const canSelect = (a: Account) => !loading.value && a.enabled && a.supported && !manualActive(a)
 const canDetect = (a: Account) => canSelect(a) && onSchedule(a)
+const searchNeedle=computed(()=>search.value.trim().toLowerCase())
+const searchable=computed(()=>new Map(accounts.value.map(a=>[a.id,`${a.name} ${a.email || ''} ${a.id}`.toLowerCase()])))
 const matching = computed(() => accounts.value.filter(a => {
-  const j = jobOf(a)
   return (!plan.value || (a.planType || 'unknown') === plan.value)
     && (!state.value || (state.value === 'disabled' ? !a.enabled : a.enabled && a.status === state.value))
     && (!group.value || (group.value === '__ungrouped__' ? !a.groups.length : a.groups.some(g => g.id === group.value)))
-    && (!search.value.trim() || `${a.name} ${a.email || ''} ${a.id}`.toLowerCase().includes(search.value.trim().toLowerCase()))
+    && (!searchNeedle.value || searchable.value.get(a.id)?.includes(searchNeedle.value))
     && (!pausedOnly.value || paused(a.id))
     && (!queueOnly.value || activeSets.value.all.has(a.id))
-    && (!stageFilter.value || !!j)
+    && (!stageFilter.value || !!jobOf(a))
     && (!resultFilter.value || accountCategory(a) === resultFilter.value)
 }))
 // 排班计数受其他筛选条件影响，但不被当前排班标签自身限制。
@@ -288,13 +293,22 @@ watch(()=>JSON.stringify(visibleTails.value),(_,__,invalidate)=>{
   },100)
   invalidate(()=>{cancelled=true;clearTimeout(task)})
 },{immediate:true})
-function trendRows(id:string){
+function mergeTrend(id:string){
   const current=byAccount.value.get(id)??[], tail=trends.value.get(id)
   if(!tail || tail.oldest!==current.at(-1)?.id) return current
   const seen=new Set(current.map(j=>j.id))
   return [...current,...tail.rows.filter(j=>!seen.has(j.id))].sort((a,b)=>b.createdAt-a.createdAt).slice(0,Math.min(10,config.value?.retentionPerAccount??100))
 }
 
+// Preserve unchanged timeline arrays across progress deltas and clock ticks.
+const visibleTrends=computed<Map<string,Job[]>>((prev)=>{
+  const next=new Map<string,Job[]>()
+  for(const a of visible.value){
+    const rows=mergeTrend(a.id), old=prev?.get(a.id)
+    next.set(a.id,old && rows.length===old.length && rows.every((j,i)=>j===old[i]) ? old : rows)
+  }
+  return next
+})
 const pageCandidates = computed(() => visible.value.filter(canSelect))
 const chosen = computed(() => accounts.value.filter(a => selectedIds.value.has(a.id) && canSelect(a)))
 const probeIds = computed(() => chosen.value.filter(onSchedule).map(a=>a.id))
@@ -324,12 +338,21 @@ const queueStats = computed(() => {
   const eta=rate && activeJobs.value && done+failed>=2 ? retryWait(Math.ceil(activeJobs.value/rate*60)*1000) : '—'
   return {flying,retries,done,failed,rate:rate.toFixed(1),eta,age:retryWait(Math.max(0,now-oldest))}
 })
-const activeJobs = computed(() => jobs.value.filter(j => active(j)).length)
-const manualJobs = computed(() => jobs.value.filter(j => j.source === 'manual' && active(j)).length)
-const scheduledJobs = computed(() => jobs.value.filter(j => j.source === 'schedule' && active(j)).length)
-const triggeredJobs = computed(() => jobs.value.filter(j => j.source === 'error_code' && active(j)).length)
-const recoveryJobs = computed(() => jobs.value.filter(j=>j.source==='recovery' && active(j)).length)
-const runningJobs = computed(() => jobs.value.filter(j => j.status === 'running').length)
+const queueCounts=computed(()=>{
+  const counts={total:0,running:0,manual:0,schedule:0,error_code:0,recovery:0}
+  for(const j of jobs.value) if(active(j)){
+    counts.total++
+    if(j.status==='running') counts.running++
+    if(j.source==='manual'||j.source==='schedule'||j.source==='error_code'||j.source==='recovery') counts[j.source]++
+  }
+  return counts
+})
+const activeJobs = computed(() => queueCounts.value.total)
+const manualJobs = computed(() => queueCounts.value.manual)
+const scheduledJobs = computed(() => queueCounts.value.schedule)
+const triggeredJobs = computed(() => queueCounts.value.error_code)
+const recoveryJobs = computed(() => queueCounts.value.recovery)
+const runningJobs = computed(() => queueCounts.value.running)
 const queueBreakdown = computed(() => [['手动', manualJobs.value], ['定时', scheduledJobs.value], ['日志触发', triggeredJobs.value], ['恢复复检', recoveryJobs.value]].filter(([, n]) => n).map(([label, n]) => `${label} ${n}`).join(' · '))
 const detectable = computed(() => accounts.value.filter(a => a.enabled && a.supported && onSchedule(a)).length)
 const disabledCount = computed(() => accounts.value.filter(a => !a.enabled).length)
@@ -396,7 +419,9 @@ const currentRound = computed(() => report.value?.rounds[roundIndex.value])
 watch([search,plan,state,group,resultFilter,dutyFilter,stageFilter,queueOnly,pausedOnly,pageSize,accountSort], () => { page.value=1 })
 watch([historySearch,historyVerdict,historySize], () => { historyPage.value=1 })
 watch(filtered, a => { page.value=Math.min(page.value,Math.max(1,Math.ceil(a.length/pageSize.value))) })
-watch(history, a => { historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(a.length/historySize.value))) })
+watch(()=>tab.value==='history' ? history.value.length : undefined, count=>{
+  if(count!==undefined) historyPage.value=Math.min(historyPage.value,Math.max(1,Math.ceil(count/historySize.value)))
+})
 watch(() => report.value?.id, () => { showAllModels.value=false })
 
 const baseColumns: TableColumn<Account>[] = [{key:'select',label:'',kind:'selection',width:48},{key:'identity',label:'账户',sortable:true,kind:'identity',minWidth:250},{key:'plan',label:'订阅',sortable:true,kind:'custom',width:90},{key:'groups',label:'分组',sortable:true,kind:'custom',minWidth:140},{key:'status',label:'账户状态',sortable:true,kind:'custom',width:128},{key:'result',label:'检测结果',sortable:true,kind:'custom',minWidth:280},{key:'time',label:'检测时间',sortable:true,kind:'custom',width:150},{key:'actions',label:'操作',kind:'actions',width:270}]
@@ -518,17 +543,18 @@ const keyName = computed(() => keys.value.find(k => k.id === config.value?.keyId
 
 // A separate POST owns the model streams. Never block submit, progress or
 // cancellation on it. CPR maintenance remains available without an open page.
-let dispatching=false, dispatchAfter=0
-async function dispatchQueue() {
-  if (disposed || dispatching || Date.now()<dispatchAfter) return
-  dispatching=true
-  try {
-    await api.dispatch()
-  } catch (e) {
-    dispatchAfter=Date.now()+10000
-    if (!disposed) error.value=`即时调度未完成，后台将检查队列。${(e as Error).message}`
-  } finally {
-    dispatching=false
+const dispatchWorkers=ref(0)
+let dispatching=0, dispatchAfter=0
+function dispatchQueue(online=0) {
+  if (disposed || Date.now()<dispatchAfter) return
+  const wanted=Math.min(4,Math.ceil((config.value?.maxConcurrency ?? 8)/16))
+  const missing=wanted-Math.max(online,dispatching)
+  for(let i=0;i<missing;i++) {
+    dispatching++
+    void api.dispatch().catch((e:Error)=>{
+      dispatchAfter=Date.now()+10000
+      if(!disposed) error.value=`即时调度调用未完成，后台将检查队列。${e.message}`
+    }).finally(()=>{dispatching--})
   }
 }
 
@@ -539,7 +565,8 @@ async function refreshProgress() {
   if(r.delta && (r.previousRevision!==base || !base)) {progressRevision=undefined;return}
   progressRevision=r.revision; nextDue.value=r.nextDue; scheduleError.value=r.scheduleError; errorTrigger.value=r.errorTrigger ?? errorTrigger.value
   if (r.dispatchLimit) dispatchLimit.value = r.dispatchLimit
-  if (r.dispatchReady) void dispatchQueue()
+  dispatchWorkers.value=r.dispatchWorkers ?? 0
+  if (r.dispatchReady) dispatchQueue(dispatchWorkers.value)
   void refreshProtection(false,r.filterStatus)
   if (!r.changed || !r.jobs) return
   const previousActions=jobById.value
@@ -547,13 +574,17 @@ async function refreshProgress() {
     const remove=new Set(r.removedJobIds || [])
     if (!remove.size && !r.jobs.length) return
     for (const row of r.jobs) remove.add(row.id)
-    const next=jobs.value.filter(j=>!remove.has(j.id))
-    // Positions are in final display order; insert from the head, not the tail.
+    const retained=jobs.value.filter(j=>!remove.has(j.id))
+    const next:Job[]=[]
+    let index=0
+    // Delta positions are ascending final indices. Merge once instead of splicing per update.
     for(const row of r.jobs){
       const pos=row.position
-      if(pos==null || !Number.isSafeInteger(pos) || pos<0 || pos>next.length){progressRevision=undefined;return}
-      next.splice(pos,0,row)
+      if(pos==null || !Number.isSafeInteger(pos) || pos<next.length || pos-next.length>retained.length-index){progressRevision=undefined;return}
+      while(next.length<pos) next.push(retained[index++])
+      next.push(row)
     }
+    while(index<retained.length) next.push(retained[index++])
     jobs.value=next
   } else jobs.value=r.jobs
   if (r.jobs.some(j=>{
@@ -561,7 +592,7 @@ async function refreshProgress() {
     return (j.triggerGroupVerified && !prev?.triggerGroupVerified)
       || (j.disableState==='disabled' && prev?.disableState!==j.disableState)
       || (j.groupState==='moved' && prev?.groupState!==j.groupState)
-  })) await loadAccounts()
+  })) queueAccountRefresh()
   const current=report.value
   if (reportOpen.value && current) {
     const job=r.jobs.find(j=>j.id===current.id)
@@ -588,21 +619,46 @@ async function poll() {
   try { await refreshProgress(); failures=0 } catch(e) { failures++; if (failures>=3) error.value=(e as Error).message }
   finally { polling=false; schedulePoll() }
 }
-function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); schedulePoll(0)} }
+function visibilityChanged() { if (document.hidden) {if(timer) clearTimeout(timer)} else {clock.value=Date.now(); if(refreshSince) queueAccountRefresh(); schedulePoll(0)} }
 
+// Collapse bursts of move/disable events without blocking progress polling.
+let refreshTimer:ReturnType<typeof setTimeout>|undefined
+let refreshSince=0
+function queueAccountRefresh(){
+  if(disposed) return
+  if(!refreshSince) refreshSince=Date.now()
+  if(refreshTimer) clearTimeout(refreshTimer)
+  refreshTimer=setTimeout(flushAccountRefresh,Math.max(0,Math.min(3000,refreshSince+30000-Date.now())))
+}
+function flushAccountRefresh(){
+  refreshTimer=undefined
+  if(disposed || document.hidden || accountPause.value) return
+  if(accountProgress.value!==undefined || busy.value || loading.value){
+    refreshTimer=setTimeout(flushAccountRefresh,1500)
+    return
+  }
+  void loadAccounts().catch(e=>{if(!disposed) error.value=(e as Error).message})
+}
 let accountRead=0
 const accountPause=shallowRef<{cursor:AccountCursor;message:string}>()
 const accountProgress=ref<number>()
 const accountSyncedAt=ref<number>()
 async function loadAccounts(progressive=false, cursor:AccountCursor={rows:[],offset:0,limit:50,sync:createRequestId(),refresh:!progressive}) {
+  if(cursor.refresh && cursor.offset===0){
+    if(refreshTimer) clearTimeout(refreshTimer)
+    refreshTimer=undefined;refreshSince=0
+  }
   const seq=++accountRead
   const current=()=>!disposed && seq===accountRead
   accountPause.value=undefined
   accountProgress.value=cursor.offset
+  let lastPaint=0
   try {
     const result=await api.accounts(rows=>{
       accountProgress.value=rows.length
-      if(progressive) accounts.value=rows
+      if(progressive && (!lastPaint || Date.now()-lastPaint>=600)){
+        accounts.value=rows.slice();lastPaint=Date.now()
+      }
     }, cursor, current)
     if(current()) {
       accounts.value=result.accounts
@@ -611,9 +667,13 @@ async function loadAccounts(progressive=false, cursor:AccountCursor={rows:[],off
   } catch(e) {
     if(!current()) return
     if(!(e instanceof HostTimeout)) throw e
+    if(progressive) accounts.value=cursor.rows.slice()
     accountPause.value={cursor,message:e.message}
   } finally {
-    if(current()) accountProgress.value=undefined
+    if(current()) {
+      accountProgress.value=undefined
+      if(refreshSince && !refreshTimer && !accountPause.value) queueAccountRefresh()
+    }
   }
 }
 function resumeAccounts() {
@@ -622,7 +682,7 @@ function resumeAccounts() {
 }
 function refreshAccounts() { return action(()=>loadAccounts()) }
 async function action(fn: () => Promise<void>) { if(busy.value) return; busy.value=true; error.value=''; notice.value=''; try { await fn() } catch(e) { error.value=(e as Error).message } finally { busy.value=false; schedulePoll(0) } }
-async function loadBootstrap() { const b=await api.bootstrap(); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) }
+async function loadBootstrap() { const b=await api.bootstrap(); config.value=b.config; if(!b.configRevision) config.value.schedule.timezone=Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; revision.value=b.configRevision; banks.value=b.banks; keys.value=b.keys; allGroups.value=b.groups; jobs.value=b.jobs; progressRevision=b.revision; nextDue.value=b.nextDue; scheduleError.value=b.scheduleError; errorTrigger.value=b.errorTrigger; settingsKey.value++; await refreshProtection(true) }
 async function load() {
   loading.value=true
   const results=await Promise.allSettled([loadBootstrap(),loadAccounts(true)])
@@ -748,8 +808,8 @@ async function moveAccountGroup(a: Account, group: 'normal' | 'degraded', id: st
   })
 }
 async function retryGroup(id:string) { await action(async () => { await api.retryGroup(id); await refreshJobs(); await loadAccounts(); if(report.value?.id===id) report.value=await api.report(id) }) }
-onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{clock.value=Date.now()},1000); await load(); schedulePoll(0) })
-onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
+onMounted(async () => { document.addEventListener('visibilitychange',visibilityChanged); clockTimer=setInterval(()=>{if(!document.hidden)clock.value=Date.now()},1000); await load(); schedulePoll(0) })
+onUnmounted(() => { disposed=true; if(refreshTimer) clearTimeout(refreshTimer); if(timer) clearTimeout(timer); if(clockTimer) clearInterval(clockTimer); document.removeEventListener('visibilitychange',visibilityChanged) })
 </script>
 
 <template>
@@ -842,10 +902,11 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
           </button>
           <span>排班以最近一次刷新账户为准</span>
         </div>
-        <div v-if="config?.fastMode" class="fast-stats tabular" aria-label="极速调度状态">
-          <span class="fast-title"><Zap :size="14"/>极速调度</span>
-          <span title="已发出但尚未收到回执的请求 / 动态上限；降速时不会打断在途请求">实际并发 <b>{{ queueStats.flying }} / {{ dispatchLimit ?? Math.min(4,config.maxConcurrency) }}</b></span>
+        <div v-if="config && (config.fastMode || config.maxConcurrency>16)" class="fast-stats tabular" :aria-label="config.fastMode ? '极速调度状态' : '并行调度状态'">
+          <span class="fast-title"><Zap :size="14"/>{{ config.fastMode ? '极速调度' : '并行调度' }}</span>
+          <span title="已发出但尚未收到回执的请求 / 动态上限；降速时不会打断在途请求">实际并发 <b>{{ queueStats.flying }} / {{ Math.min(dispatchLimit ?? config.maxConcurrency, 16*Math.max(1,dispatchWorkers)) }}</b></span>
           <span>排队 <b>{{ activeJobs-runningJobs }}</b></span>
+          <span v-if="config.maxConcurrency>16" title="每个执行器最多 16 路；只有后台维护时最多 16 路">执行器 {{ dispatchWorkers }} · 设定上限 {{ config.maxConcurrency }}</span>
           <span>等待重试 <b>{{ queueStats.retries }}</b></span>
           <span v-if="activeJobs">最久未完成 <b>{{ queueStats.age }}</b></span>
           <span class="fast-period">近 5 分钟</span>
@@ -906,7 +967,7 @@ onUnmounted(() => { disposed=true; if(timer) clearTimeout(timer); if(clockTimer)
                 <span v-else-if="jobOf(row)!.probeMode==='candy'" class="cand-inline tabular">{{ candyLabel(jobOf(row)!) }}</span>
                 <span v-else-if="jobOf(row)!.prediction" class="cand-inline" :class="{ 'is-degraded': degradedModels.has(jobOf(row)!.prediction!) }" :title="`最高候选 ${jobOf(row)!.prediction} · ${jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability)}`"><span class="mono">{{ jobOf(row)!.prediction }}</span><b class="tabular">{{ jobOf(row)!.probability == null ? '仅排名' : percent(jobOf(row)!.probability) }}</b></span>
               </div>
-              <AccountTimeline compact :rows="trendRows(row.id)" :busy="busy" @open="openReport" @summary="id=>openHistory(row,id)" />
+              <AccountTimeline compact :rows="visibleTrends.get(row.id) ?? []" :busy="busy" @open="openReport" @summary="id=>openHistory(row,id)" />
               <span v-if="detailText(jobOf(row)!)" class="cell-sub live-progress" :class="detailClass(jobOf(row)!)" role="status" :title="detailText(jobOf(row)!)">{{ detailText(jobOf(row)!) }}</span>
             </div>
             <span v-else class="cell-empty">尚未检测</span>
